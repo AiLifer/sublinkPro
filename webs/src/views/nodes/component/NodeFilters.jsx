@@ -29,8 +29,11 @@ import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 // utils
 import {
   createEmptyUnlockRule,
+  filterCountryOptions,
   formatCountry,
+  formatCountryOption,
   formatUnlockProviderLabel,
+  getCountryName,
   getUnlockProviderOptions,
   getUnlockRuleModeOptions,
   getUnlockStatusOptions,
@@ -82,7 +85,7 @@ export default function NodeFilters({
   protocolOptions,
   onReset
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const theme = useTheme();
   const { isDark } = useResolvedColorScheme();
   const tokens = getNodeThemeTokens(theme, isDark);
@@ -251,13 +254,24 @@ export default function NodeFilters({
           options={countryOptions}
           value={countryFilter}
           onChange={(_, newValue) => setCountryFilter(newValue)}
-          sx={{ minWidth: 150, ...fieldControlSx }}
-          getOptionLabel={(option) => formatCountry(option)}
+          filterOptions={(options, state) => filterCountryOptions(options, state, i18n.language)}
+          sx={{ minWidth: 220, ...fieldControlSx }}
+          getOptionLabel={(option) => formatCountryOption(option, i18n.language)}
           renderOption={(props, option) => {
             const { key, ...otherProps } = props;
+            const countryName = getCountryName(option, i18n.language);
             return (
               <li key={key} {...otherProps}>
-                {formatCountry(option)}
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0, width: '100%' }}>
+                  <Box component="span" sx={{ flexShrink: 0 }}>
+                    {formatCountry(option) || option}
+                  </Box>
+                  {countryName && (
+                    <Typography variant="body2" color="text.secondary" noWrap title={countryName}>
+                      {countryName}
+                    </Typography>
+                  )}
+                </Box>
               </li>
             );
           }}
@@ -267,7 +281,7 @@ export default function NodeFilters({
               return (
                 <Chip
                   key={key}
-                  label={formatCountry(option)}
+                  label={formatCountryOption(option, i18n.language)}
                   size="small"
                   sx={{
                     ...getNodeColorChipSx(theme, tokens, theme.palette.primary.main, { deletable: true }),

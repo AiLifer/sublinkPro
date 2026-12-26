@@ -3195,7 +3195,7 @@
       "residentialType": "住宅属性",
       "ipType": "IP类型",
       "countryCode": "国家代码",
-      "countryPlaceholder": "选择国家",
+      "countryPlaceholder": "搜索或选择国家",
       "tags": "标签",
       "tagsPlaceholder": "选择标签",
       "unlock": {

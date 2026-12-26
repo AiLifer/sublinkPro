@@ -3195,7 +3195,7 @@
       "residentialType": "Residential attribute",
       "ipType": "IP type",
       "countryCode": "Country code",
-      "countryPlaceholder": "Select country",
+      "countryPlaceholder": "Search or select country",
       "tags": "Tags",
       "tagsPlaceholder": "Select tags",
       "unlock": {

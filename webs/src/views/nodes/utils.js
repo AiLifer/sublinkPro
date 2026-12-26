@@ -1,8 +1,11 @@
 import i18n from 'i18n';
 import { getFraudScoreLevel, getQualityStatusMeta, QUALITY_STATUS, QUALITY_STATUS_OPTIONS } from 'utils/fraudScore';
 import {
+  filterCountryOptions as filterCountryDisplayOptions,
   formatCountry as formatCountryDisplay,
+  formatCountryOption as formatCountryDisplayOption,
   getCountryDisplay as getCountryDisplayInfo,
+  getCountryName as getCountryDisplayName,
   isoToFlag as isoCodeToFlag
 } from 'utils/countryDisplay';
 
@@ -713,6 +716,15 @@ export const isoToFlag = isoCodeToFlag;
 
 // 格式化国家显示 (国旗emoji + 代码)
 export const formatCountry = formatCountryDisplay;
+
+// 获取本地化国家名称
+export const getCountryName = getCountryDisplayName;
+
+// 格式化国家下拉选项显示 (国旗emoji + 代码 + 国家名称)
+export const formatCountryOption = formatCountryDisplayOption;
+
+// 国家选项检索过滤
+export const filterCountryOptions = filterCountryDisplayOptions;
 
 // 获取国家显示信息，包含未知国家回退
 export const getCountryDisplay = getCountryDisplayInfo;
