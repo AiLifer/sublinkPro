@@ -136,14 +136,19 @@ PUT	/api/v1/proxy-gateway/accounts/:id	UpdateSocks5Account	proxy-gateway	partial
 DELETE	/api/v1/proxy-gateway/connections	DeleteSocks5Connections	proxy-gateway	tool	proxy_gateway_disconnect_all	proxy_gateway:write	TestMCPAdministrationTools
 GET	/api/v1/proxy-gateway/connections	GetSocks5Connections	proxy-gateway	partial	proxy_gateway_connections	proxy_gateway:read	TestMCPAdministrationTools
 DELETE	/api/v1/proxy-gateway/connections/:id	DeleteSocks5Connection	proxy-gateway	tool	proxy_gateway_disconnect	proxy_gateway:write	TestMCPAdministrationTools
+GET	/api/v1/proxy-gateway/docker-ports	GetGatewayDockerPorts	proxy-gateway	web	/system/proxy-gateway	administrator session	TestGatewaySubscriptionAPIAndClientFormats
 GET	/api/v1/proxy-gateway/health	GetProxyGatewayHealth	proxy-gateway	tool	proxy_gateway_health	proxy_gateway:read	TestMCPAdministrationTools
 POST	/api/v1/proxy-gateway/health/probe	ProbeSocks5Health	proxy-gateway	tool	proxy_gateway_probe	proxy_gateway:write	TestMCPAdministrationTools
+POST	/api/v1/proxy-gateway/keygen	GenerateGatewayKey	proxy-gateway	web	/system/proxy-gateway	administrator session	TestGatewaySubscriptionAPIAndClientFormats
 GET	/api/v1/proxy-gateway/listeners	ListSocks5Listeners	proxy-gateway	partial	proxy_gateway_status	proxy_gateway:read	TestMCPAdministrationTools
 POST	/api/v1/proxy-gateway/listeners	CreateSocks5Listener	proxy-gateway	tool	proxy_gateway_listener_save	proxy_gateway:write	TestMCPExpandedCoverage
 DELETE	/api/v1/proxy-gateway/listeners/:id	DeleteSocks5Listener	proxy-gateway	tool	proxy_gateway_listener_delete	proxy_gateway:write	TestMCPExpandedCoverage
 PUT	/api/v1/proxy-gateway/listeners/:id	UpdateSocks5Listener	proxy-gateway	tool	proxy_gateway_listener_save	proxy_gateway:write	TestMCPExpandedCoverage
+GET	/api/v1/proxy-gateway/listeners/:id/links	GetGatewayListenerLinks	proxy-gateway	web	/system/proxy-gateway	administrator session	TestGatewaySubscriptionAPIAndClientFormats
 GET	/api/v1/proxy-gateway/node-stats	GetSocks5RoutingSnapshot	proxy-gateway	tool	proxy_gateway_routing	proxy_gateway:read	TestMCPAdministrationTools
 POST	/api/v1/proxy-gateway/node-stats/reset	ResetSocks5RuntimeStats	proxy-gateway	tool	proxy_gateway_reset_node_stats	proxy_gateway:write	TestMCPAdministrationTools
+GET	/api/v1/proxy-gateway/protocols	ListGatewayProtocols	proxy-gateway	web	/system/proxy-gateway	administrator session	TestGatewaySubscriptionAPIAndClientFormats
+POST	/api/v1/proxy-gateway/quick-relay	QuickCreateGatewayRelay	proxy-gateway	web	/nodes	administrator session	TestGatewayQuickRelayAPI
 GET	/api/v1/proxy-gateway/routing-profiles	ListSocks5RoutingProfiles	proxy-gateway	tool	proxy_gateway_profiles	proxy_gateway:read	TestMCPAdministrationTools
 POST	/api/v1/proxy-gateway/routing-profiles	CreateSocks5RoutingProfile	proxy-gateway	tool	proxy_gateway_profile_save	proxy_gateway:write	TestMCPExpandedCoverage
 DELETE	/api/v1/proxy-gateway/routing-profiles/:id	DeleteSocks5RoutingProfile	proxy-gateway	tool	proxy_gateway_profile_delete	proxy_gateway:write	TestMCPExpandedCoverage
@@ -154,6 +159,12 @@ POST	/api/v1/proxy-gateway/start	StartProxyGateway	proxy-gateway	tool	proxy_gate
 POST	/api/v1/proxy-gateway/stats/reset	ResetProxyGatewayStats	proxy-gateway	tool	proxy_gateway_reset_totals	proxy_gateway:write	TestMCPAdministrationTools
 GET	/api/v1/proxy-gateway/status	GetSocks5Status	proxy-gateway	tool	proxy_gateway_status	proxy_gateway:read	TestMCPAdministrationTools
 POST	/api/v1/proxy-gateway/stop	StopSocks5	proxy-gateway	tool	proxy_gateway_stop	proxy_gateway:write	TestMCPAdministrationTools
+GET	/api/v1/proxy-gateway/subscriptions	ListGatewaySubscriptions	proxy-gateway	web	/system/proxy-gateway	administrator session	TestGatewaySubscriptionAPIAndClientFormats
+POST	/api/v1/proxy-gateway/subscriptions	CreateGatewaySubscription	proxy-gateway	web	/system/proxy-gateway	administrator session	TestGatewaySubscriptionAPIAndClientFormats
+POST	/api/v1/proxy-gateway/subscriptions/preview	PreviewGatewaySubscription	proxy-gateway	web	/system/proxy-gateway	administrator session	TestGatewaySubscriptionAPIAndClientFormats
+DELETE	/api/v1/proxy-gateway/subscriptions/:id	DeleteGatewaySubscription	proxy-gateway	web	/system/proxy-gateway	administrator session	TestGatewaySubscriptionAPIAndClientFormats
+PUT	/api/v1/proxy-gateway/subscriptions/:id	UpdateGatewaySubscription	proxy-gateway	web	/system/proxy-gateway	administrator session	TestGatewaySubscriptionAPIAndClientFormats
+POST	/api/v1/proxy-gateway/subscriptions/:id/reset-token	ResetGatewaySubscriptionToken	proxy-gateway	web	/system/proxy-gateway	administrator session	TestGatewaySubscriptionAPIAndClientFormats
 GET	/api/v1/rule-providers/:id	RuleProviderDetail	services/ruleproviders	tool	rule_providers_get	rule_providers:read	TestMCPDomainReads
 POST	/api/v1/rule-providers/:id/refresh	RuleProviderRefresh	services/ruleproviders	tool	rule_providers_refresh	rule_providers:write	TestMCPDomainReads
 POST	/api/v1/rule-providers/add	RuleProviderSave	services/ruleproviders	tool	rule_providers_save	rule_providers:write	TestMCPAdministrationTools
@@ -302,5 +313,7 @@ POST	/api/v1/users/update-profile	UserUpdateProfile	models.User	web	/system/sett
 GET	/api/v1/version	GetVersion.func1	version	tool	settings_version	settings:read	TestMCPDomainReads
 GET	/c/	GetClient	subscription renderer	public	Share-authorized publication and retrieval	—	—
 HEAD	/c/	GetClient	subscription renderer	public	Share-authorized publication and retrieval	—	—
+GET	/c/gateway	GetGatewaySubscriptionClient	proxy-gateway	public	Token-authorized gateway subscription publication and retrieval	—	—
+HEAD	/c/gateway	GetGatewaySubscriptionClient	proxy-gateway	public	Token-authorized gateway subscription publication and retrieval	—	—
 GET	/ruleset/:name	RuleProviderDownload	services/ruleproviders	public	Public rule-set retrieval	—	—
 HEAD	/ruleset/:name	RuleProviderDownload	services/ruleproviders	public	Public rule-set retrieval	—	—

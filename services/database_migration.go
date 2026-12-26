@@ -327,6 +327,10 @@ func executeDatabaseMigration(ctx context.Context, taskID, uploadPath, originalN
 			return err
 		}
 
+		if err := importGatewaySubscriptions(state); err != nil {
+			return err
+		}
+
 		if err := importSubLogs(state); err != nil {
 			return err
 		}
@@ -765,6 +769,7 @@ func clearTargetBusinessData(tx *gorm.DB) error {
 		&models.SubLogs{},
 		&models.ShareDevice{},
 		&models.SubscriptionShare{},
+		&models.GatewaySubscription{},
 		&models.SubscriptionChainRule{},
 		&models.GroupAirportSort{},
 		&models.SubcriptionNode{},
@@ -1292,6 +1297,22 @@ func importShareDevices(state *databaseMigrationState) error {
 	return nil
 }
 
+func importGatewaySubscriptions(state *databaseMigrationState) error {
+	state.result.Imported["gateway_subscriptions"] = 0
+	if !state.source.Migrator().HasTable(&models.GatewaySubscription{}) {
+		return nil
+	}
+	var subs []models.GatewaySubscription
+	if err := state.source.Find(&subs).Error; err != nil {
+		return fmt.Errorf("读取源网关订阅失败: %w", err)
+	}
+	if err := restoreRecords(state, subs); err != nil {
+		return fmt.Errorf("导入网关订阅失败: %w", err)
+	}
+	state.result.Imported["gateway_subscriptions"] = len(subs)
+	return nil
+}
+
 func importSubLogs(state *databaseMigrationState) error {
 	if !state.options.IncludeSubLogs {
 		return nil
@@ -1759,6 +1780,7 @@ func reloadRuntimeStateAfterMigration() error {
 		models.InitIPInfoCache,
 		models.InitHostCache,
 		models.InitSubscriptionShareCache,
+		models.InitGatewaySubscriptionCache,
 		models.InitChainRuleCache,
 	}
 
@@ -1872,6 +1894,7 @@ func sequenceTables(tx *gorm.DB) []string {
 		&models.IPInfo{},
 		&models.Host{},
 		&models.SubscriptionShare{},
+		&models.GatewaySubscription{},
 		&models.ShareDevice{},
 		&models.SubscriptionChainRule{},
 		&models.Airport{},

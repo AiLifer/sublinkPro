@@ -105,3 +105,47 @@ export function probeSocks5Health(params) {
 export function startProxyGateway() {
   return request({ url: '/v1/proxy-gateway/start', method: 'post' });
 }
+
+export function getGatewayProtocols() {
+  return request({ url: '/v1/proxy-gateway/protocols', method: 'get' });
+}
+
+export function generateGatewayKey(data) {
+  return request({ url: '/v1/proxy-gateway/keygen', method: 'post', data });
+}
+
+export function getGatewayDockerPorts(signal) {
+  return request({ url: '/v1/proxy-gateway/docker-ports', method: 'get', signal });
+}
+
+export function quickCreateGatewayRelay(data) {
+  return request({ url: '/v1/proxy-gateway/quick-relay', method: 'post', data });
+}
+
+export function getGatewayListenerLinks(id, params) {
+  return request({ url: `/v1/proxy-gateway/listeners/${encodeURIComponent(id)}/links`, method: 'get', params });
+}
+
+export function getGatewaySubscriptions() {
+  return request({ url: '/v1/proxy-gateway/subscriptions', method: 'get' });
+}
+
+export function createGatewaySubscription(data) {
+  return request({ url: '/v1/proxy-gateway/subscriptions', method: 'post', data });
+}
+
+export function updateGatewaySubscription(id, data) {
+  return request({ url: `/v1/proxy-gateway/subscriptions/${encodeURIComponent(id)}`, method: 'put', data });
+}
+
+export function deleteGatewaySubscription(id) {
+  return request({ url: `/v1/proxy-gateway/subscriptions/${encodeURIComponent(id)}`, method: 'delete' });
+}
+
+export function resetGatewaySubscriptionToken(id) {
+  return request({ url: `/v1/proxy-gateway/subscriptions/${encodeURIComponent(id)}/reset-token`, method: 'post' });
+}
+
+export function previewGatewaySubscription(data) {
+  return request({ url: '/v1/proxy-gateway/subscriptions/preview', method: 'post', data });
+}

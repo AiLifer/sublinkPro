@@ -892,32 +892,43 @@ These endpoints require a login session and are restricted in demo mode. The sta
 
 **Sub-Store:** **GET** `/settings/substore` · **POST** `/settings/substore` · **POST** `/settings/substore/test`
 
-### Proxy gateway (SOCKS5 / HTTP / Mixed)
+### Proxy gateway (VLESS Reality / Shadowsocks / Hysteria2 / SOCKS5 / HTTP / Mixed)
 
-Proxy gateway management requires an authenticated administrator. Demo mode restricts writes and the active connection list. The retired `/api/v1/settings/socks5` namespace returns `404`. Update clients to the new paths. The former `/profiles`, `/routing`, and `/routing/reset` move to `/routing-profiles`, `/node-stats`, and `/node-stats/reset` under the new prefix.
+Proxy gateway management requires an authenticated administrator. Demo mode restricts writes, secret/key generation, exported listener links, and the active connection list. The retired `/api/v1/settings/socks5` namespace returns `404`. Update clients to the new paths. The former `/profiles`, `/routing`, and `/routing/reset` move to `/routing-profiles`, `/node-stats`, and `/node-stats/reset` under the new prefix.
 
-- **GET** `/api/v1/proxy-gateway/settings` — read public gateway settings. The plaintext password is never returned.
+- **GET** `/api/v1/proxy-gateway/settings` — read public gateway settings (including `publicHost` and `respectNodeDialer`). Plaintext passwords are never returned.
 - **POST** `/api/v1/proxy-gateway/settings` — save and apply JSON settings:
   `enabled`, `listenAddress`, `port`, `username`, optional `password`, `clearPassword`, `nodeId`,
   `selection` (`best`, `random`, `round_robin`, `smart`, or `specific`), `requireAuth`, `maxAttempts` (1-5),
   `dialTimeoutSeconds` (1-120), `failureCooldownSeconds` (0-3600), `specificFallback`,
   `maxConnections` (1-10000), `maxConnectionsPerClient` (1..maxConnections),
   `idleTimeoutSeconds` (0-86400), `maxConnectionDurationSeconds` (0-604800), `healthCheckEnabled`,
-  `healthCheckIntervalSeconds` (10-3600), `healthCheckTimeoutSeconds` (1-30), and candidate-pool arrays
+  `healthCheckIntervalSeconds` (10-3600), `healthCheckTimeoutSeconds` (1-30), candidate-pool arrays
   `candidateGroups`, `candidateSources`, `candidateProtocols`, `candidateCountries`, `candidateTags`, `stickySessionEnabled`,
-  `stickySessionMode` (`client_ip`, `username`, or `target_host`), and `stickySessionTtlSeconds` (60-604800).
+  `stickySessionMode` (`client_ip`, `username`, or `target_host`), `stickySessionTtlSeconds` (60-604800),
+  `publicHost` (default advertise host/domain for encrypted link & subscription export), and `respectNodeDialer` (chain through an outbound node's configured dialer proxy).
   Candidate-pool fields combine with AND; values inside one field combine with OR. Empty arrays do not restrict the pool.
   `candidateTags` contains full, case-sensitive node tag names from `GET /api/v1/tags/list`.
   Optional fields may be omitted to preserve saved values for legacy clients. `0` disables either connection timeout.
   If applying the saved settings fails, the application error includes the latest saved public configuration in `data.settings`.
 - **POST** `/api/v1/proxy-gateway/start` — resume using saved settings. Both the gateway and at least one listener must be enabled.
 - **POST** `/api/v1/proxy-gateway/stop` — stop all listeners and keep saved settings. Start and stop return the status response shape.
-- **GET** `/api/v1/proxy-gateway/status` — read `data.enabled`, `data.running`, `data.listeners`, aggregate connection and traffic counters in `data.stats`, and health counts deduplicated across running listeners in `data.health`. Running listeners include `effectiveRequireAuth`, the actual authentication requirement of the active listener.
+- **GET** `/api/v1/proxy-gateway/status` — read `data.enabled`, `data.running`, `data.listeners` (including `effectivePublicHost`, `effectivePublicPort`, `transports`, `expandedNodeCount`, and `effectiveRequireAuth`), aggregate connection and traffic counters in `data.stats`, and health counts deduplicated across running listeners in `data.health`.
 - **GET** `/api/v1/proxy-gateway/health` — read sweep timing and counts plus up to 200 node details, including status, latency, cooldown, a bounded error message, and the reporting `listenerId`.
-- **GET/POST** `/api/v1/proxy-gateway/listeners` — list or create listener endpoints (`id`, `protocol`: `socks5|http|mixed`, `enabled`, `listenAddress`, `port`, `defaultProfileId`, nullable `requireAuth`).
+- **GET** `/api/v1/proxy-gateway/protocols` — list metadata for all registered inbound protocols (`vless`, `shadowsocks`, `hysteria2`, `mixed`, `socks5`, `http`).
+- **POST** `/api/v1/proxy-gateway/keygen` — **JSON** (demo-restricted) generate protocol credentials (`{"type": "reality" | "short_id" | "uuid" | "ss2022_128" | "ss2022_256" | "password" | "self_signed_cert", "sni": "..."}`).
+- **GET** `/api/v1/proxy-gateway/docker-ports` — return Docker TCP/UDP port mapping entries (`mappings`, `composeSnippet`, `dockerFlags`) derived from all enabled listeners.
+- **POST** `/api/v1/proxy-gateway/quick-relay` — **JSON** (demo-restricted) atomically provision selected landing `nodeIds` behind this gateway (`mode`: `pool|per_node`, optional `name`, `listenerIds`, optional `newListener`, optional `publicHost`, `respectNodeDialer`), hot-reload the gateway, and return newly materialized links, created profiles/accounts/listener, and Docker port mappings (rolling back on error).
+- **GET/POST** `/api/v1/proxy-gateway/listeners` — list or create listener endpoints (`id`, `protocol`: `vless|shadowsocks|hysteria2|socks5|http|mixed`, `enabled`, `listenAddress`, `port`, optional `publicHost`, `publicPort`, `nodeNamePrefix`, `defaultProfileId`, nullable `requireAuth`, `allowedAccountIds`, and `protocolOptions`). Private keys and server/obfs passwords are encrypted at rest and never returned in API responses. TCP and UDP endpoints are checked independently so VLESS (TCP) and Hysteria2 (UDP) can share the same port.
 - **PUT/DELETE** `/api/v1/proxy-gateway/listeners/:id` — replace or delete a listener endpoint.
-- **GET/POST** `/api/v1/proxy-gateway/accounts` — list or create independent credentials bound to routing profiles. Plaintext passwords are never returned.
-- **PUT/DELETE** `/api/v1/proxy-gateway/accounts/:id` — replace or delete an independent account; an omitted/empty update password keeps the saved password.
+- **GET** `/api/v1/proxy-gateway/listeners/:id/links` — (demo-restricted) materialize and return all expanded client links for an encrypted listener (optional `?template=...`).
+- **GET/POST** `/api/v1/proxy-gateway/accounts` — list or create independent credentials bound to routing profiles (`id`, `username`, optional `displayName`, `password`, `uuid`, `ss2022Key128`, `ss2022Key256`, `profileId`, `enabled`). Missing secrets are auto-generated on creation and encrypted at rest; raw secrets are never returned.
+- **PUT/DELETE** `/api/v1/proxy-gateway/accounts/:id` — replace or delete an independent account; omitted/empty secret fields keep the saved values.
+- **GET/POST** `/api/v1/proxy-gateway/subscriptions` — list or create token-gated gateway subscriptions (`name`, `enabled`, `listenerIds`, `accountIds`, `nodeNameTemplate`, `clashTemplate`, `surgeTemplate`, `expireType`, `expireDays`, `expireAt`).
+- **POST** `/api/v1/proxy-gateway/subscriptions/preview` — **JSON** preview expanded nodes for a `(listenerIds, accountIds, nodeNameTemplate)` selection.
+- **PUT/DELETE** `/api/v1/proxy-gateway/subscriptions/:id` — update or delete a gateway subscription.
+- **POST** `/api/v1/proxy-gateway/subscriptions/:id/reset-token` — (demo-restricted) rotate a gateway subscription token and invalidate the previous URL.
+- **GET/HEAD** `/c/gateway` (query: `?token=<gatewaySubToken>&client=<auto|clash|mihomo|surge|v2ray|uri|sing-box|...>`) — public client subscription endpoint (independent of `SUBLINK_WEB_BASE_PATH`) that dynamically expands selected encrypted listeners × accounts into multi-client subscription output.
 - **GET** `/api/v1/proxy-gateway/routing-profiles` — list the virtual `default` routing profile and saved custom profiles.
 - **POST** `/api/v1/proxy-gateway/routing-profiles` — create a custom routing profile with an independent candidate pool and routing settings, including `candidateTags`. Custom profiles accept `stickySessionMode` as `profile_account` (the default for new and existing profiles) or `target_host`. Set `stickySessionEnabled: true` to use the selected mode.
 - **PUT** `/api/v1/proxy-gateway/routing-profiles/:id` — replace a custom profile. Omit `candidateTags` or pass `[]` to clear its tag filter. Omit `stickySessionMode` to preserve the saved mode.

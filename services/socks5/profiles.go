@@ -40,9 +40,11 @@ type RoutingProfile struct {
 	CandidateProtocols      []string `json:"candidateProtocols"`
 	CandidateCountries      []string `json:"candidateCountries"`
 	CandidateTags           []string `json:"candidateTags"`
+	CandidateNodeIDs        []int    `json:"candidateNodeIds,omitempty"`
 	StickySessionEnabled    bool     `json:"stickySessionEnabled"`
 	StickySessionMode       string   `json:"stickySessionMode"`
 	StickySessionTTLSeconds int      `json:"stickySessionTtlSeconds"`
+	RespectNodeDialer       bool     `json:"respectNodeDialer"`
 	IsDefault               bool     `json:"isDefault"`
 	CandidateCount          int      `json:"candidateCount"`
 }
@@ -51,6 +53,7 @@ type routingIdentity struct {
 	RawUsername string
 	ProfileID   string
 	ProfileName string
+	AccountKey  string
 	Account     string
 	Extended    bool
 }
@@ -89,8 +92,12 @@ func routingProfileStickyKey(profile RoutingProfile, cfg Config, identity routin
 	if cfg.StickySessionMode == stickySessionModeTargetHost {
 		return targetHostStickyKey(profile.ID, host)
 	}
-	if identity.Account != "" {
-		return "profile:" + profile.ID + ":account:" + identity.Account
+	accountKey := strings.TrimSpace(identity.AccountKey)
+	if accountKey == "" {
+		accountKey = identity.Account
+	}
+	if accountKey != "" {
+		return "profile:" + profile.ID + ":account:" + accountKey
 	}
 	if !profile.IsDefault || identity.Extended {
 		if clientAddress == "" {
@@ -116,8 +123,31 @@ func defaultRoutingProfile(cfg Config) RoutingProfile {
 		CandidateProtocols: append([]string{}, cfg.CandidateProtocols...), CandidateCountries: append([]string{}, cfg.CandidateCountries...),
 		CandidateTags:        append([]string{}, cfg.CandidateTags...),
 		StickySessionEnabled: cfg.StickySessionEnabled, StickySessionMode: cfg.StickySessionMode,
-		StickySessionTTLSeconds: cfg.StickySessionTTLSeconds, IsDefault: true,
+		StickySessionTTLSeconds: cfg.StickySessionTTLSeconds, RespectNodeDialer: cfg.RespectNodeDialer, IsDefault: true,
 	}
+}
+
+func normalizeCandidateNodeIDs(ids []int) []int {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(ids))
+	out := make([]int, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	sort.Ints(out)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func normalizeRoutingProfile(base Config, profile RoutingProfile) (RoutingProfile, error) {
@@ -153,7 +183,7 @@ func normalizeRoutingProfile(base Config, profile RoutingProfile) (RoutingProfil
 		profile.StickySessionTTLSeconds = base.StickySessionTTLSeconds
 	}
 	cfg := profile.apply(base)
-	normalized, err := normalizeGatewayConfig(cfg)
+	normalized, err := normalizeGatewayConfig(cfg, true)
 	if err != nil {
 		return profile, err
 	}
@@ -168,6 +198,7 @@ func normalizeRoutingProfile(base Config, profile RoutingProfile) (RoutingProfil
 	profile.CandidateProtocols = append([]string{}, normalized.CandidateProtocols...)
 	profile.CandidateCountries = append([]string{}, normalized.CandidateCountries...)
 	profile.CandidateTags = append([]string{}, normalized.CandidateTags...)
+	profile.CandidateNodeIDs = normalizeCandidateNodeIDs(profile.CandidateNodeIDs)
 	profile.StickySessionTTLSeconds = normalized.StickySessionTTLSeconds
 	profile.IsDefault = false
 	return profile, nil
@@ -186,12 +217,14 @@ func (profile RoutingProfile) apply(base Config) Config {
 	cfg.CandidateProtocols = append([]string{}, profile.CandidateProtocols...)
 	cfg.CandidateCountries = append([]string{}, profile.CandidateCountries...)
 	cfg.CandidateTags = append([]string{}, profile.CandidateTags...)
+	cfg.CandidateNodeIDs = normalizeCandidateNodeIDs(profile.CandidateNodeIDs)
 	cfg.StickySessionEnabled = profile.StickySessionEnabled
 	cfg.StickySessionMode = defaultStickySessionMode
 	if profile.StickySessionMode == stickySessionModeTargetHost {
 		cfg.StickySessionMode = stickySessionModeTargetHost
 	}
 	cfg.StickySessionTTLSeconds = profile.StickySessionTTLSeconds
+	cfg.RespectNodeDialer = profile.RespectNodeDialer
 	return cfg
 }
 
@@ -487,6 +520,39 @@ func (s *routingProfileStore) monitoringCandidates() []models.Node {
 		})
 	}
 	return candidates
+}
+
+func (s *Server) allProfileProbeTargets() (directNodes, dialerNodes []models.Node) {
+	profiles := s.profiles.enabled()
+	seenDirect := make(map[string]struct{})
+	seenDialer := make(map[string]struct{})
+	for _, profile := range profiles {
+		resolvedProfile, cfg, ok := s.profiles.resolve(profile.ID)
+		if !ok {
+			continue
+		}
+		profileNodes, err := listCandidateNodesFunc(cfg)
+		if err != nil {
+			continue
+		}
+		for _, node := range profileNodes {
+			key := adapterKey(node)
+			if resolvedProfile.RespectNodeDialer {
+				if _, exists := seenDialer[key]; exists {
+					continue
+				}
+				seenDialer[key] = struct{}{}
+				dialerNodes = append(dialerNodes, node)
+			} else {
+				if _, exists := seenDirect[key]; exists {
+					continue
+				}
+				seenDirect[key] = struct{}{}
+				directNodes = append(directNodes, node)
+			}
+		}
+	}
+	return directNodes, dialerNodes
 }
 
 func (s *Server) allProfileCandidateNodes() []models.Node {

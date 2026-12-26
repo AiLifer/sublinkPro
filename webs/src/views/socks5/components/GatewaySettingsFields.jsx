@@ -3,10 +3,12 @@ import { useTranslation } from 'react-i18next';
 
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
+import Button from '@mui/material/Button';
 import Card from '@mui/material/Card';
 import CardContent from '@mui/material/CardContent';
 import FormControlLabel from '@mui/material/FormControlLabel';
 import FormHelperText from '@mui/material/FormHelperText';
+import InputAdornment from '@mui/material/InputAdornment';
 import MenuItem from '@mui/material/MenuItem';
 import Stack from '@mui/material/Stack';
 import Switch from '@mui/material/Switch';
@@ -112,12 +114,28 @@ export default function GatewaySettingsFields({ section, form, update, error, bu
   let title = label(`page.groups.${section}`);
   let contents;
   if (section === 'listeners') {
+    const currentHost = typeof window !== 'undefined' ? window.location.hostname.replace(/^\[|\]$/g, '') : '';
     contents = (
       <>
         <Box>
           {toggle('enabled')}
           <FormHelperText>{label('page.enabledHelper')}</FormHelperText>
         </Box>
+        {text('publicHost', {
+          placeholder: 'relay.example.com',
+          helperText: label('form.publicHostHelper'),
+          slotProps: {
+            input: {
+              endAdornment: currentHost ? (
+                <InputAdornment position="end">
+                  <Button size="small" disabled={busy} onClick={() => update({ publicHost: currentHost })}>
+                    {label('form.useCurrentHost')}
+                  </Button>
+                </InputAdornment>
+              ) : null
+            }
+          }
+        })}
         {group(
           'limits',
           grid(
@@ -175,6 +193,10 @@ export default function GatewaySettingsFields({ section, form, update, error, bu
                 {number('failureCooldownSeconds')}
               </>
             )}
+            <Box>
+              {toggle('respectNodeDialer')}
+              <FormHelperText>{label('form.respectNodeDialerHelper')}</FormHelperText>
+            </Box>
             <Box>
               {toggle('stickySessionEnabled')}
               <FormHelperText>{label(specific ? 'form.stickySessionSpecificHelper' : 'form.stickySessionEnabledHelper')}</FormHelperText>

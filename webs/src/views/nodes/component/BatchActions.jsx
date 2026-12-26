@@ -6,6 +6,7 @@ import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Checkbox from '@mui/material/Checkbox';
 import Stack from '@mui/material/Stack';
+import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import Chip from '@mui/material/Chip';
 import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
@@ -15,6 +16,7 @@ import { useTranslation } from 'react-i18next';
 import DeleteIcon from '@mui/icons-material/Delete';
 import ClearIcon from '@mui/icons-material/Clear';
 import FileDownloadIcon from '@mui/icons-material/FileDownload';
+import HubOutlinedIcon from '@mui/icons-material/HubOutlined';
 import { getNodeActionButtonSx, getNodeThemeTokens } from '../nodeTheme';
 import { withAlpha } from 'utils/colorUtils';
 
@@ -31,6 +33,7 @@ export default function BatchActions({
   onSource,
   onCountry,
   onDialerProxy,
+  onQuickRelay,
   onExport,
   onTag,
   onRemoveTag
@@ -167,6 +170,21 @@ export default function BatchActions({
       >
         {t('nodes.batch.changeDialerProxy')}
       </Button>
+      <Tooltip title={t('nodes.batch.quickRelayTooltip')}>
+        <span>
+          <Button
+            size="small"
+            color="primary"
+            variant="contained"
+            startIcon={<HubOutlinedIcon />}
+            onClick={onQuickRelay}
+            disabled={!hasSelection}
+            sx={getNodeActionButtonSx(theme, tokens, tokens.palette.primary.main, { variant: 'solid' })}
+          >
+            {t('nodes.batch.quickRelay')}
+          </Button>
+        </span>
+      </Tooltip>
       <Button
         size="small"
         color="secondary"
@@ -201,6 +219,7 @@ BatchActions.propTypes = {
   onSource: PropTypes.func.isRequired,
   onCountry: PropTypes.func.isRequired,
   onDialerProxy: PropTypes.func.isRequired,
+  onQuickRelay: PropTypes.func.isRequired,
   onExport: PropTypes.func.isRequired,
   onTag: PropTypes.func.isRequired,
   onRemoveTag: PropTypes.func.isRequired

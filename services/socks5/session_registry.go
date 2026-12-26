@@ -73,6 +73,13 @@ func (c *connectionInfo) touch() {
 	c.mu.Unlock()
 }
 
+func (c *connectionInfo) lastActivity() time.Time {
+	c.mu.Lock()
+	ts := c.LastActivity
+	c.mu.Unlock()
+	return ts
+}
+
 func (c *connectionInfo) close() {
 	c.closeOnce.Do(func() {
 		if c.cancel != nil {
@@ -162,10 +169,17 @@ func clientIP(address string) string {
 }
 
 func (r *sessionRegistry) register(parent context.Context, client net.Conn) (*connectionInfo, context.Context, bool) {
+	ip := ""
+	if client != nil && client.RemoteAddr() != nil {
+		ip = clientIP(client.RemoteAddr().String())
+	}
+	return r.registerWithAddress(parent, client, ip)
+}
+
+func (r *sessionRegistry) registerWithAddress(parent context.Context, client net.Conn, ip string) (*connectionInfo, context.Context, bool) {
 	if parent.Err() != nil {
 		return nil, nil, false
 	}
-	ip := clientIP(client.RemoteAddr().String())
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if parent.Err() != nil {
@@ -174,7 +188,7 @@ func (r *sessionRegistry) register(parent context.Context, client net.Conn) (*co
 	if r.max > 0 && len(r.sessions) >= r.max {
 		return nil, nil, false
 	}
-	if r.perIP > 0 {
+	if r.perIP > 0 && ip != "" {
 		count := 0
 		for _, session := range r.sessions {
 			if session.ClientAddress == ip {

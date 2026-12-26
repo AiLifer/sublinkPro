@@ -51,6 +51,8 @@ const (
 	settingStickySessionEnabled         = "socks5_sticky_session_enabled"
 	settingStickySessionMode            = "socks5_sticky_session_mode"
 	settingStickySessionTTLSeconds      = "socks5_sticky_session_ttl_seconds"
+	settingPublicHost                   = "socks5_public_host"
+	settingRespectNodeDialer            = "socks5_respect_node_dialer"
 
 	defaultListenAddress                = "127.0.0.1"
 	defaultPort                         = 1080
@@ -96,9 +98,13 @@ type Config struct {
 	CandidateProtocols           []string
 	CandidateCountries           []string
 	CandidateTags                []string
+	CandidateNodeIDs             []int
 	StickySessionEnabled         bool
 	StickySessionMode            string
 	StickySessionTTLSeconds      int
+	PublicHost                   string
+	RespectNodeDialer            bool
+	SelfLoopEndpoints            []string
 	ClearPassword                bool
 }
 
@@ -132,6 +138,8 @@ type PublicConfig struct {
 	StickySessionEnabled         bool     `json:"stickySessionEnabled"`
 	StickySessionMode            string   `json:"stickySessionMode"`
 	StickySessionTTLSeconds      int      `json:"stickySessionTtlSeconds"`
+	PublicHost                   string   `json:"publicHost"`
+	RespectNodeDialer            bool     `json:"respectNodeDialer"`
 	Running                      bool     `json:"running"`
 	BoundAddress                 string   `json:"boundAddress,omitempty"`
 }
@@ -211,6 +219,12 @@ func LoadConfig() (Config, error) {
 	if value, err := models.GetSetting(settingStickySessionMode); err == nil && strings.TrimSpace(value) != "" {
 		cfg.StickySessionMode = strings.ToLower(strings.TrimSpace(value))
 	}
+	if value, err := models.GetSetting(settingPublicHost); err == nil {
+		cfg.PublicHost = strings.TrimSpace(value)
+	}
+	if value, err := models.GetSetting(settingRespectNodeDialer); err == nil && strings.TrimSpace(value) != "" {
+		cfg.RespectNodeDialer = value == "true"
+	}
 	for key, target := range map[string]*int{settingMaxConnections: &cfg.MaxConnections, settingMaxConnectionsPerClient: &cfg.MaxConnectionsPerClient, settingIdleTimeoutSeconds: &cfg.IdleTimeoutSeconds, settingMaxConnectionDurationSeconds: &cfg.MaxConnectionDurationSeconds, settingHealthCheckIntervalSeconds: &cfg.HealthCheckIntervalSeconds, settingHealthCheckTimeoutSeconds: &cfg.HealthCheckTimeoutSeconds, settingStickySessionTTLSeconds: &cfg.StickySessionTTLSeconds} {
 		if value, err := models.GetSetting(key); err == nil && strings.TrimSpace(value) != "" {
 			parsed, parseErr := strconv.Atoi(value)
@@ -233,12 +247,12 @@ func LoadConfig() (Config, error) {
 		}
 		*target = values
 	}
-	return normalizeGatewayConfig(cfg)
+	return normalizeGatewayConfig(cfg, true)
 }
 
 // NormalizeConfig validates a config that will be used by an individual listener.
 func NormalizeConfig(cfg Config) (Config, error) {
-	cfg, err := normalizeGatewayConfig(cfg)
+	cfg, err := normalizeGatewayConfig(cfg, false)
 	if err != nil {
 		return cfg, err
 	}
@@ -249,7 +263,14 @@ func NormalizeConfig(cfg Config) (Config, error) {
 }
 
 // The base address is a fallback value. Persisted listeners define their own addresses.
-func normalizeGatewayConfig(cfg Config) (Config, error) {
+// When allowEmptyLegacyCredentials is true, legacy shared username/password validation is deferred
+// to individual legacy (socks5/http/mixed) listeners so encrypted-only deployments don't need them.
+func normalizeGatewayConfig(cfg Config, allowEmptyLegacyCredentials ...bool) (Config, error) {
+	skipLegacyCreds := len(allowEmptyLegacyCredentials) > 0 && allowEmptyLegacyCredentials[0]
+	cfg.PublicHost = strings.TrimSpace(cfg.PublicHost)
+	if len(cfg.PublicHost) > 255 {
+		return cfg, errors.New("gateway public host must be at most 255 bytes")
+	}
 	if strings.TrimSpace(cfg.ListenAddress) == "" {
 		cfg.ListenAddress = defaultListenAddress
 	}
@@ -283,7 +304,7 @@ func normalizeGatewayConfig(cfg Config) (Config, error) {
 	if cfg.FailureCooldownSeconds < 0 || cfg.FailureCooldownSeconds > 3600 {
 		return cfg, errors.New("SOCKS5 failure cooldown must be between 0 and 3600 seconds")
 	}
-	if cfg.Enabled && cfg.RequireAuth && (strings.TrimSpace(cfg.Username) == "" || cfg.Password == "") {
+	if !skipLegacyCreds && cfg.Enabled && cfg.RequireAuth && (strings.TrimSpace(cfg.Username) == "" || cfg.Password == "") {
 		return cfg, errors.New("SOCKS5 username and password are required when authentication is enabled")
 	}
 	if len(cfg.Username) > 255 || len(cfg.Password) > 255 {
@@ -404,7 +425,7 @@ func encodeStringListSetting(values []string) string {
 }
 
 func SaveConfig(input Config) (Config, error) {
-	cfg, err := normalizeGatewayConfig(input)
+	cfg, err := normalizeGatewayConfig(input, true)
 	if err != nil {
 		return cfg, err
 	}
@@ -413,11 +434,23 @@ func SaveConfig(input Config) (Config, error) {
 		if err != nil {
 			return cfg, err
 		}
+		hasEnabledLegacy := false
+		hasEnabledEncrypted := false
 		for _, listener := range listeners {
 			if listener.Enabled {
+				if IsMihomoInboundProtocol(listener.Protocol) {
+					hasEnabledEncrypted = true
+				} else {
+					hasEnabledLegacy = true
+				}
 				if _, err := listenerConfig(cfg, listener); err != nil {
 					return cfg, fmt.Errorf("invalid SOCKS5 listener %q: %w", listener.ID, err)
 				}
+			}
+		}
+		if !hasEnabledEncrypted && !hasEnabledLegacy {
+			if _, err := normalizeGatewayConfig(cfg, false); err != nil {
+				return cfg, err
 			}
 		}
 	}
@@ -457,6 +490,8 @@ func SaveConfig(input Config) (Config, error) {
 		settingStickySessionEnabled:         strconv.FormatBool(cfg.StickySessionEnabled),
 		settingStickySessionMode:            cfg.StickySessionMode,
 		settingStickySessionTTLSeconds:      strconv.Itoa(cfg.StickySessionTTLSeconds),
+		settingPublicHost:                   cfg.PublicHost,
+		settingRespectNodeDialer:            strconv.FormatBool(cfg.RespectNodeDialer),
 	}
 	if cfg.ClearPassword {
 		values[settingPassword] = ""
@@ -498,21 +533,24 @@ func ToPublicConfig(cfg Config, running bool, boundAddress string) PublicConfig 
 		CandidateTags:        append([]string{}, cfg.CandidateTags...),
 		StickySessionEnabled: cfg.StickySessionEnabled, StickySessionMode: cfg.StickySessionMode,
 		StickySessionTTLSeconds: cfg.StickySessionTTLSeconds,
-		Running:                 running, BoundAddress: boundAddress,
+		PublicHost:              cfg.PublicHost, RespectNodeDialer: cfg.RespectNodeDialer,
+		Running: running, BoundAddress: boundAddress,
 	}
 }
 
 // DialFunc allows tests and future routing implementations to replace mihomo dialing.
 type DialFunc func(ctx context.Context, node models.Node, host string, port uint16) (net.Conn, error)
 
-// Server serves TCP proxy requests over a supplied listener.
+// Server serves proxy requests over a supplied listener or mihomo inbound tunnel.
 type Server struct {
 	protocol         string
 	cfg              Config
 	listenerID       string
 	defaultProfileID string
 	dial             DialFunc
+	packetDial       PacketDialFunc
 	pool             *adapterPool
+	dialerPool       *adapterPool
 	router           *nodeRouter
 	profiles         *routingProfileStore
 	accounts         *accountStore
@@ -536,7 +574,12 @@ func newServerForListener(cfg Config, dial DialFunc, listenerID, defaultProfile,
 	if err != nil {
 		return nil, err
 	}
-	normalized, err := NormalizeConfig(cfg)
+	var normalized Config
+	if IsMihomoInboundProtocol(protocol) {
+		normalized, err = normalizeGatewayConfig(cfg, true)
+	} else {
+		normalized, err = NormalizeConfig(cfg)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -559,10 +602,25 @@ func newServerForListener(cfg Config, dial DialFunc, listenerID, defaultProfile,
 	server := &Server{protocol: protocol, cfg: normalized, listenerID: listenerID, defaultProfileID: defaultProfile, dial: dial, router: newNodeRouter(), profiles: profiles, accounts: accounts, registry: registry, closed: make(chan struct{})}
 	if server.dial == nil {
 		server.pool = newAdapterPool(nil)
+		server.dialerPool = newAdapterPoolWithDialer(true)
 		server.dial = server.dialWithPool
+		server.packetDial = server.dialPacketWithPool
 	}
 	server.healthProbe = server.defaultHealthProbe
 	return server, nil
+}
+
+func (s *Server) beginConnection() bool {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.closing {
+		return false
+	}
+	if s.activeConns == 0 {
+		s.connZero = make(chan struct{})
+	}
+	s.activeConns++
+	return true
 }
 
 func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
@@ -575,17 +633,10 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 			}
 			return err
 		}
-		s.connMu.Lock()
-		if s.closing {
-			s.connMu.Unlock()
+		if !s.beginConnection() {
 			_ = conn.Close()
 			continue
 		}
-		if s.activeConns == 0 {
-			s.connZero = make(chan struct{})
-		}
-		s.activeConns++
-		s.connMu.Unlock()
 		go func() {
 			defer s.finishConnection()
 			s.serveConn(ctx, conn)
@@ -725,6 +776,8 @@ func (s *Server) dialTarget(ctx context.Context, session *connectionInfo, identi
 		return nil, nil, err
 	}
 	ctx = context.WithValue(ctx, inboundProtocolKey{}, protocol)
+	ctx = context.WithValue(ctx, respectNodeDialerKey{}, routingCfg.RespectNodeDialer)
+	health := s.router.healthFor(routingCfg.RespectNodeDialer)
 	for _, node := range nodes {
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
@@ -733,7 +786,7 @@ func (s *Server) dialTarget(ctx context.Context, session *connectionInfo, identi
 		upstream, dialErr := s.dial(dialCtx, node, host, port)
 		cancel()
 		if dialErr == nil && upstream != nil {
-			s.router.health.recordSuccess(node)
+			health.recordSuccess(node)
 			release := s.router.runtime.start(node)
 			s.router.sticky.bind(affinityKey, node, time.Duration(routingCfg.StickySessionTTLSeconds)*time.Second)
 			session.setUpstream(upstream, node)
@@ -743,10 +796,77 @@ func (s *Server) dialTarget(ctx context.Context, session *connectionInfo, identi
 			dialErr = errors.New("outbound returned no connection")
 		}
 		s.router.runtime.recordFailure(node)
-		s.router.health.recordFailureReason(node, time.Duration(routingCfg.FailureCooldownSeconds)*time.Second, s.sanitizeProbeError(node, dialErr))
+		health.recordFailureReason(node, time.Duration(routingCfg.FailureCooldownSeconds)*time.Second, s.sanitizeProbeError(node, dialErr))
 	}
 	s.router.sticky.remove(affinityKey)
 	return nil, nil, errors.New("no outbound node could connect")
+}
+
+var errOutboundUDPNotSupported = errors.New("outbound node does not support UDP")
+
+func (s *Server) dialPacketTarget(ctx context.Context, session *connectionInfo, identity routingIdentity, host string, port uint16, protocol string) (constant.PacketConn, func(), error) {
+	if s.packetDial == nil {
+		return nil, nil, errors.New("UDP packet dialing is unavailable")
+	}
+	profile, routingCfg, ok := s.profiles.resolve(identity.ProfileID)
+	if !ok {
+		return nil, nil, errors.New("routing profile is unavailable")
+	}
+	identity.ProfileName = profile.Name
+	session.setRoutingIdentity(identity)
+	session.mu.Lock()
+	session.Target = net.JoinHostPort(host, strconv.Itoa(int(port)))
+	session.Phase = "handshake"
+	session.NodeName = ""
+	session.mu.Unlock()
+	affinityKey := routingProfileStickyKey(profile, routingCfg, identity, session.ClientAddress, host)
+	if routingCfg.StickySessionMode == stickySessionModeTargetHost && affinityKey != "" {
+		finish, err := s.router.sticky.awaitBinding(ctx, affinityKey)
+		if err != nil {
+			return nil, nil, err
+		}
+		if finish != nil {
+			defer finish()
+		}
+	}
+	nodes, err := s.router.candidatesForScope(routingCfg, affinityKey, profile.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	ctx = context.WithValue(ctx, inboundProtocolKey{}, protocol)
+	ctx = context.WithValue(ctx, respectNodeDialerKey{}, routingCfg.RespectNodeDialer)
+	health := s.router.healthFor(routingCfg.RespectNodeDialer)
+	meta := &constant.Metadata{NetWork: constant.UDP, Type: inboundConstantType(protocol), Host: host, DstPort: port}
+	for _, node := range nodes {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		dialCtx, cancel := context.WithTimeout(ctx, time.Duration(routingCfg.DialTimeoutSeconds)*time.Second)
+		pc, dialErr := s.packetDial(dialCtx, node, meta)
+		cancel()
+		if dialErr == nil && pc != nil {
+			health.recordSuccess(node)
+			release := s.router.runtime.start(node)
+			s.router.sticky.bind(affinityKey, node, time.Duration(routingCfg.StickySessionTTLSeconds)*time.Second)
+			session.mu.Lock()
+			session.NodeName = node.EffectiveName()
+			session.Phase = "connected"
+			session.LastActivity = time.Now()
+			session.mu.Unlock()
+			return pc, release, nil
+		}
+		if errors.Is(dialErr, errOutboundUDPNotSupported) {
+			// Capability mismatch is not a node outage; keep TCP health and cooldown unaffected.
+			continue
+		}
+		if dialErr == nil {
+			dialErr = errors.New("outbound returned no UDP packet connection")
+		}
+		s.router.runtime.recordFailure(node)
+		health.recordFailureReason(node, time.Duration(routingCfg.FailureCooldownSeconds)*time.Second, s.sanitizeProbeError(node, dialErr))
+	}
+	s.router.sticky.remove(affinityKey)
+	return nil, nil, errors.New("no outbound node could connect UDP")
 }
 
 func (s *Server) authenticate(conn net.Conn) (routingIdentity, error) {
@@ -810,7 +930,7 @@ func (s *Server) authenticateCredentials(rawUsername string, password []byte) (r
 		if !authenticated || !ok {
 			return invalid, errors.New("invalid proxy credentials")
 		}
-		return routingIdentity{RawUsername: rawUsername, ProfileID: profile.ID, ProfileName: profile.Name, Account: account.Username, Extended: true}, nil
+		return routingIdentity{RawUsername: rawUsername, ProfileID: profile.ID, ProfileName: profile.Name, AccountKey: "id:" + account.ID, Account: account.Username, Extended: true}, nil
 	}
 	username := []byte(rawUsername)
 	baseUsername := []byte(s.cfg.Username)
@@ -895,21 +1015,59 @@ func writeReply(conn net.Conn, code byte) error {
 	return err
 }
 
+type respectNodeDialerKey struct{}
+
+func inboundConstantType(protocol string) constant.Type {
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case ProtocolHTTP:
+		return constant.HTTP
+	case ProtocolVLESS:
+		return constant.VLESS
+	case ProtocolShadowsocks:
+		return constant.SHADOWSOCKS
+	case ProtocolHysteria2:
+		return constant.HYSTERIA2
+	default:
+		return constant.SOCKS5
+	}
+}
+
+func (s *Server) poolForContext(ctx context.Context) *adapterPool {
+	if respect, _ := ctx.Value(respectNodeDialerKey{}).(bool); respect && s.dialerPool != nil {
+		return s.dialerPool
+	}
+	return s.pool
+}
+
 func (s *Server) dialWithPool(ctx context.Context, node models.Node, host string, port uint16) (net.Conn, error) {
-	adapter, lease, err := s.pool.acquire(node)
+	adapter, lease, err := s.poolForContext(ctx).acquire(node)
 	if err != nil {
 		return nil, err
 	}
-	inbound := constant.SOCKS5
-	if protocol, _ := ctx.Value(inboundProtocolKey{}).(string); protocol == ProtocolHTTP {
-		inbound = constant.HTTP
-	}
-	conn, err := adapter.DialContext(ctx, &constant.Metadata{NetWork: constant.TCP, Type: inbound, Host: host, DstPort: port})
+	protocol, _ := ctx.Value(inboundProtocolKey{}).(string)
+	conn, err := adapter.DialContext(ctx, &constant.Metadata{NetWork: constant.TCP, Type: inboundConstantType(protocol), Host: host, DstPort: port})
 	if err != nil {
 		lease.release(true)
 		return nil, err
 	}
 	return &pooledConn{Conn: conn, lease: lease}, nil
+}
+
+func (s *Server) dialPacketWithPool(ctx context.Context, node models.Node, metadata *constant.Metadata) (constant.PacketConn, error) {
+	adapter, lease, err := s.poolForContext(ctx).acquire(node)
+	if err != nil {
+		return nil, err
+	}
+	if !adapter.SupportUDP() {
+		lease.release(false)
+		return nil, errOutboundUDPNotSupported
+	}
+	pc, err := adapter.ListenPacketContext(ctx, metadata)
+	if err != nil {
+		lease.release(true)
+		return nil, err
+	}
+	return &pooledPacketConn{PacketConn: pc, lease: lease}, nil
 }
 
 func (s *Server) Close() {
@@ -938,6 +1096,9 @@ func (s *Server) Close() {
 		if s.pool != nil {
 			s.pool.close()
 		}
+		if s.dialerPool != nil {
+			s.dialerPool.close()
+		}
 		close(s.closed)
 	})
 	<-s.closed
@@ -955,23 +1116,47 @@ func isLoopbackListenAddress(address string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// Manager owns the optional long-lived listeners.
+// Manager owns the optional long-lived listeners (both legacy TCP and mihomo encrypted inbounds).
 type listenerRuntime struct {
 	spec     ListenerSpec
 	cfg      Config
 	listener net.Listener
+	inbound  constant.InboundListener
+	tunnel   *gatewayTunnel
+	accounts []Account
 	ctx      context.Context
 	cancel   context.CancelFunc
 	server   *Server
 }
 
+func (r *listenerRuntime) isRunning() bool {
+	return r != nil && (r.listener != nil || r.inbound != nil)
+}
+
+func (r *listenerRuntime) boundAddress() string {
+	if r == nil {
+		return ""
+	}
+	if r.listener != nil && r.listener.Addr() != nil {
+		return r.listener.Addr().String()
+	}
+	if r.inbound != nil {
+		if addr := strings.TrimSpace(r.inbound.Address()); addr != "" {
+			return addr
+		}
+		return strings.TrimSpace(r.inbound.RawAddress())
+	}
+	return ""
+}
+
 type Manager struct {
-	applyMu   sync.Mutex
-	mu        sync.Mutex
-	cfg       Config
-	specs     []ListenerSpec
-	dial      DialFunc
-	listeners map[string]*listenerRuntime
+	applyMu    sync.Mutex
+	mu         sync.Mutex
+	cfg        Config
+	specs      []ListenerSpec
+	dial       DialFunc
+	packetDial PacketDialFunc
+	listeners  map[string]*listenerRuntime
 }
 
 var defaultManager = &Manager{}
@@ -999,8 +1184,91 @@ func (m *Manager) SaveAndApplyConfig(cfg, previous Config) (Config, error) {
 	return saved, nil
 }
 
+var localInterfaceIPsFunc = localInterfaceIPs
+
+func localInterfaceIPs() []net.IP {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, addr := range addrs {
+		switch v := addr.(type) {
+		case *net.IPNet:
+			if v.IP != nil {
+				ips = append(ips, v.IP)
+			}
+		case *net.IPAddr:
+			if v.IP != nil {
+				ips = append(ips, v.IP)
+			}
+		}
+	}
+	return ips
+}
+
+func collectSelfLoopEndpoints(base Config, listeners []ListenerSpec) []string {
+	endpoints := make([]string, 0, len(listeners)*4)
+	seen := make(map[string]struct{}, len(listeners)*4)
+	addExact := func(host string, port int) {
+		if port <= 0 {
+			return
+		}
+		ep := normalizeEndpointHostPort(host, strconv.Itoa(port))
+		if ep == "" {
+			return
+		}
+		if _, ok := seen[ep]; ok {
+			return
+		}
+		seen[ep] = struct{}{}
+		endpoints = append(endpoints, ep)
+	}
+	add := func(host string, port int, expandWildcard bool) {
+		if port <= 0 {
+			return
+		}
+		normalized := normalizeEndpointHost(host)
+		ip := net.ParseIP(normalized)
+		if normalized == "" || (ip != nil && ip.IsUnspecified()) {
+			if !expandWildcard {
+				return
+			}
+			isIPv6Wildcard := ip != nil && ip.To4() == nil
+			addExact("127.0.0.1", port)
+			addExact("localhost", port)
+			if isIPv6Wildcard {
+				addExact("::1", port)
+			}
+			for _, ifaceIP := range localInterfaceIPsFunc() {
+				if ifaceIP == nil || ifaceIP.IsUnspecified() {
+					continue
+				}
+				if !isIPv6Wildcard && ifaceIP.To4() == nil {
+					continue
+				}
+				addExact(ifaceIP.String(), port)
+			}
+			return
+		}
+		addExact(normalized, port)
+		if ip != nil && ip.IsLoopback() {
+			addExact("localhost", port)
+		}
+	}
+	for _, spec := range listeners {
+		if !spec.Enabled {
+			continue
+		}
+		add(spec.ListenAddress, spec.Port, true)
+		pubHost, pubPort := ResolveEffectivePublicEndpoint(base, spec)
+		add(pubHost, pubPort, false)
+	}
+	return endpoints
+}
+
 func (m *Manager) Apply(cfg Config) error {
-	normalized, err := normalizeGatewayConfig(cfg)
+	normalized, err := normalizeGatewayConfig(cfg, true)
 	if err != nil {
 		return err
 	}
@@ -1015,7 +1283,7 @@ func (m *Manager) ApplyListeners(cfg Config, listeners []ListenerSpec) error {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
-	normalized, err := normalizeGatewayConfig(cfg)
+	normalized, err := normalizeGatewayConfig(cfg, true)
 	if err != nil {
 		return err
 	}
@@ -1023,9 +1291,17 @@ func (m *Manager) ApplyListeners(cfg Config, listeners []ListenerSpec) error {
 	if err != nil {
 		return err
 	}
+	normalized.SelfLoopEndpoints = collectSelfLoopEndpoints(normalized, normalizedListeners)
+
+	allAccounts, err := loadAccounts(normalized)
+	if err != nil {
+		return err
+	}
+
 	m.mu.Lock()
 	old := maps.Clone(m.listeners)
 	dial := m.dial
+	packetDial := m.packetDial
 	m.mu.Unlock()
 
 	prepared := make(map[string]*listenerRuntime)
@@ -1033,7 +1309,7 @@ func (m *Manager) ApplyListeners(cfg Config, listeners []ListenerSpec) error {
 	rollback := func() {
 		closeNewListenerRuntimes(prepared, old)
 		for id, runtime := range displaced {
-			m.restoreRuntime(id, runtime, dial)
+			m.restoreRuntime(id, runtime, dial, packetDial)
 		}
 	}
 	if normalized.Enabled {
@@ -1046,6 +1322,57 @@ func (m *Manager) ApplyListeners(cfg Config, listeners []ListenerSpec) error {
 				rollback()
 				return cfgErr
 			}
+			listenerCfg.SelfLoopEndpoints = append([]string{}, normalized.SelfLoopEndpoints...)
+
+			if handler, isMihomo := getInboundProtocol(spec.Protocol); isMihomo {
+				eligible := resolveListenerAccounts(spec, allAccounts)
+				if existing := old[spec.ID]; existing != nil && existing.inbound != nil && configsEqual(existing.cfg, listenerCfg) && listenerSpecsEqual(existing.spec, spec) && reflect.DeepEqual(existing.accounts, eligible) {
+					prepared[spec.ID] = existing
+					continue
+				}
+				server, serverErr := newServerForListener(listenerCfg, dial, spec.ID, spec.DefaultProfileID, spec.Protocol)
+				if serverErr != nil {
+					rollback()
+					return serverErr
+				}
+				if packetDial != nil {
+					server.packetDial = packetDial
+				}
+				inboundListener, buildErr := handler.BuildListener(spec, allAccounts)
+				if buildErr != nil {
+					server.Close()
+					rollback()
+					return buildErr
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				tunnel := newGatewayTunnel(ctx, server, spec)
+				listenErr := inboundListener.Listen(tunnel)
+				if listenErr != nil {
+					existing := old[spec.ID]
+					if existing != nil && existing.isRunning() {
+						displaced[spec.ID] = existing
+						m.mu.Lock()
+						delete(m.listeners, spec.ID)
+						m.mu.Unlock()
+						closeListenerRuntime(existing)
+						listenErr = inboundListener.Listen(tunnel)
+					}
+				}
+				if listenErr != nil {
+					cancel()
+					_ = inboundListener.Close()
+					server.Close()
+					rollback()
+					return fmt.Errorf("listen %s %s: %w", spec.Protocol, spec.ID, listenErr)
+				}
+				server.startHealthLoop(ctx)
+				prepared[spec.ID] = &listenerRuntime{
+					spec: spec, cfg: listenerCfg, inbound: inboundListener, tunnel: tunnel,
+					accounts: eligible, ctx: ctx, cancel: cancel, server: server,
+				}
+				continue
+			}
+
 			endpoint := net.JoinHostPort(spec.ListenAddress, strconv.Itoa(spec.Port))
 			if existing := old[spec.ID]; listenerMatchesEndpoint(existing, spec) && configsEqual(existing.cfg, listenerCfg) && listenerSpecsEqual(existing.spec, spec) {
 				prepared[spec.ID] = existing
@@ -1092,7 +1419,7 @@ func (m *Manager) ApplyListeners(cfg Config, listeners []ListenerSpec) error {
 		closeListenerRuntime(runtime)
 	}
 	for id, runtime := range prepared {
-		if old[id] == runtime {
+		if old[id] == runtime || runtime.listener == nil {
 			continue
 		}
 		go m.serveRuntime(id, runtime)
@@ -1163,19 +1490,66 @@ func listenerMatchesEndpoint(existing *listenerRuntime, spec ListenerSpec) bool 
 	return false
 }
 
+func transportsOverlap(a, b []TransportProtocol) bool {
+	for _, ta := range a {
+		for _, tb := range b {
+			if ta == tb {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func runtimeEndpointHostPort(existing *listenerRuntime) (string, int, bool) {
+	if existing == nil {
+		return "", 0, false
+	}
+	if existing.listener != nil {
+		return listenerAddrHostPort(existing.listener.Addr())
+	}
+	if existing.inbound != nil {
+		raw := strings.TrimSpace(existing.inbound.Address())
+		if raw != "" {
+			first := strings.TrimSpace(strings.Split(raw, ",")[0])
+			if host, portText, err := net.SplitHostPort(first); err == nil {
+				if port, convErr := strconv.Atoi(portText); convErr == nil {
+					if strings.TrimSpace(host) == "" {
+						host = "::"
+					}
+					return host, port, true
+				}
+			}
+		}
+		if existing.spec.Port > 0 {
+			return existing.spec.ListenAddress, existing.spec.Port, true
+		}
+	}
+	return "", 0, false
+}
+
 func listenerConflictsWithEndpoint(existing *listenerRuntime, spec ListenerSpec) bool {
+	if existing == nil || !existing.isRunning() {
+		return false
+	}
+	if !transportsOverlap(listenerTransports(existing.spec), listenerTransports(spec)) {
+		return false
+	}
 	if listenerMatchesEndpoint(existing, spec) {
 		return true
 	}
-	if existing == nil || existing.listener == nil {
-		return false
-	}
-	boundHost, boundPort, ok := listenerAddrHostPort(existing.listener.Addr())
+	boundHost, boundPort, ok := runtimeEndpointHostPort(existing)
 	if !ok || boundPort != spec.Port {
 		return false
 	}
+	if strings.EqualFold(strings.TrimSpace(existing.spec.ListenAddress), strings.TrimSpace(spec.ListenAddress)) {
+		return true
+	}
 	boundIP := normalizeListenIP(boundHost)
 	wantIP := normalizeListenIP(spec.ListenAddress)
+	if boundIP != nil && wantIP != nil && boundIP.Equal(wantIP) {
+		return true
+	}
 	if (boundIP != nil && boundIP.IsUnspecified()) || (wantIP != nil && wantIP.IsUnspecified()) {
 		return true
 	}
@@ -1188,7 +1562,7 @@ func listenerConflictsWithEndpoint(existing *listenerRuntime, spec ListenerSpec)
 	return false
 }
 
-func (m *Manager) restoreRuntime(id string, previous *listenerRuntime, dial DialFunc) {
+func (m *Manager) restoreRuntime(id string, previous *listenerRuntime, dial DialFunc, packetDial PacketDialFunc) {
 	if previous == nil {
 		return
 	}
@@ -1196,6 +1570,37 @@ func (m *Manager) restoreRuntime(id string, previous *listenerRuntime, dial Dial
 	if err != nil {
 		return
 	}
+	if packetDial != nil {
+		server.packetDial = packetDial
+	}
+	if handler, isMihomo := getInboundProtocol(previous.spec.Protocol); isMihomo {
+		inboundListener, buildErr := handler.BuildListener(previous.spec, previous.accounts)
+		if buildErr != nil {
+			server.Close()
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		tunnel := newGatewayTunnel(ctx, server, previous.spec)
+		if listenErr := inboundListener.Listen(tunnel); listenErr != nil {
+			cancel()
+			_ = inboundListener.Close()
+			server.Close()
+			return
+		}
+		server.startHealthLoop(ctx)
+		restored := &listenerRuntime{
+			spec: previous.spec, cfg: previous.cfg, inbound: inboundListener, tunnel: tunnel,
+			accounts: previous.accounts, ctx: ctx, cancel: cancel, server: server,
+		}
+		m.mu.Lock()
+		if m.listeners == nil {
+			m.listeners = make(map[string]*listenerRuntime)
+		}
+		m.listeners[id] = restored
+		m.mu.Unlock()
+		return
+	}
+
 	var listenConfig net.ListenConfig
 	listener, err := listenConfig.Listen(context.Background(), "tcp", net.JoinHostPort(previous.spec.ListenAddress, strconv.Itoa(previous.spec.Port)))
 	if err != nil {
@@ -1219,6 +1624,12 @@ func closeListenerRuntime(runtime *listenerRuntime) {
 	}
 	if runtime.cancel != nil {
 		runtime.cancel()
+	}
+	if runtime.tunnel != nil {
+		runtime.tunnel.Close()
+	}
+	if runtime.inbound != nil {
+		_ = runtime.inbound.Close()
 	}
 	if runtime.listener != nil {
 		_ = runtime.listener.Close()
@@ -1328,6 +1739,19 @@ func (m *Manager) HealthSummary() HealthSummary {
 	return summary
 }
 
+// ApplyAccountChange applies the latest saved accounts and rolls back both persisted storage
+// and in-memory account tables if reapplying encrypted listeners fails.
+func (m *Manager) ApplyAccountChange(cfg Config, previous []Account) error {
+	if err := m.ReloadAccounts(); err != nil {
+		restoreErr := RestoreAccounts(previous)
+		for _, runtime := range m.runtimeSnapshot() {
+			runtime.server.accounts.replace(previous)
+		}
+		return errors.Join(err, restoreErr)
+	}
+	return nil
+}
+
 func (m *Manager) ReloadAccounts() error {
 	base, err := LoadConfig()
 	if err != nil {
@@ -1336,6 +1760,28 @@ func (m *Manager) ReloadAccounts() error {
 	accounts, err := loadAccounts(base)
 	if err != nil {
 		return err
+	}
+	hasEncrypted := false
+	for _, runtime := range m.runtimeSnapshot() {
+		if runtime.inbound != nil {
+			hasEncrypted = true
+		}
+	}
+	if hasEncrypted || base.Enabled {
+		listeners, loadErr := LoadListeners(base)
+		if loadErr == nil {
+			for _, spec := range listeners {
+				if spec.Enabled && IsMihomoInboundProtocol(spec.Protocol) {
+					hasEncrypted = true
+					break
+				}
+			}
+		}
+		if hasEncrypted && base.Enabled {
+			if err := m.Apply(base); err != nil {
+				return err
+			}
+		}
 	}
 	for _, runtime := range m.runtimeSnapshot() {
 		runtime.server.accounts.replace(accounts)
@@ -1407,14 +1853,17 @@ func (m *Manager) TriggerHealthProbe(listenerID, profileID string) (started bool
 		return false, false, err
 	}
 	var targets []models.Node
+	respectDialer := false
 	if profileID != "" {
-		_, targets, err = servers[0].candidateNodesForProfile(profileID)
+		var profile RoutingProfile
+		profile, targets, err = servers[0].candidateNodesForProfile(profileID)
 		if err != nil {
 			return false, false, err
 		}
+		respectDialer = profile.RespectNodeDialer
 	}
 	for _, server := range servers {
-		began, ready := server.triggerHealthProbeFor(targets, profileID != "")
+		began, ready := server.triggerHealthProbeForMode(targets, respectDialer, profileID != "")
 		started = started || began
 		available = available || ready
 	}
@@ -1474,12 +1923,24 @@ func (m *Manager) ListenerStatuses() []ListenerStatus {
 			listeners = loaded
 		}
 	}
+	allAccounts, _ := loadAccounts(base)
 	result := make([]ListenerStatus, 0, len(listeners))
 	for _, spec := range listeners {
-		status := ListenerStatus{ListenerSpec: spec}
-		if runtime := runtimes[spec.ID]; runtime != nil && runtime.listener != nil {
+		pubHost, pubPort := ResolveEffectivePublicEndpoint(base, spec)
+		expandedCount := 0
+		if IsMihomoInboundProtocol(spec.Protocol) {
+			expandedCount = len(resolveListenerAccounts(spec, allAccounts))
+		}
+		status := ListenerStatus{
+			ListenerSpec:        SanitizeListenerSpec(spec),
+			EffectivePublicHost: pubHost,
+			EffectivePublicPort: pubPort,
+			Transports:          listenerTransports(spec),
+			ExpandedNodeCount:   expandedCount,
+		}
+		if runtime := runtimes[spec.ID]; runtime != nil && runtime.isRunning() {
 			status.Running = true
-			status.BoundAddress = runtime.listener.Addr().String()
+			status.BoundAddress = runtime.boundAddress()
 			requireAuth := runtime.cfg.RequireAuth
 			status.EffectiveRequireAuth = &requireAuth
 		}
@@ -1496,6 +1957,18 @@ func (m *Manager) SetDialFuncForTest(dial DialFunc) func() {
 	return func() {
 		m.mu.Lock()
 		m.dial = previous
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) SetPacketDialFuncForTest(dial PacketDialFunc) func() {
+	m.mu.Lock()
+	previous := m.packetDial
+	m.packetDial = dial
+	m.mu.Unlock()
+	return func() {
+		m.mu.Lock()
+		m.packetDial = previous
 		m.mu.Unlock()
 	}
 }

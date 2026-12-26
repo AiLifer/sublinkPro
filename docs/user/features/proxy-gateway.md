@@ -4,9 +4,43 @@
 
 # Proxy Gateway
 
-The proxy gateway forwards client traffic through nodes already stored in SublinkPro. A **listener** determines the address, port, and protocol clients connect to. A **routing policy** determines which nodes the gateway can use and how it selects one. **Sticky sessions** give the last successful outbound node priority for the same client or destination while its binding is valid.
+The proxy gateway forwards client traffic through nodes stored in SublinkPro. Beyond local SOCKS5, HTTP, and Mixed listeners, it can run as a **public encrypted relay gateway** with **VLESS Reality**, **Shadowsocks (SS-2022 / AEAD)**, and **Hysteria2** inbounds (TCP + UDP) and export client-ready links and subscriptions.
 
-## Set up a listener
+- **Listeners** define the inbound protocol, bind address/port, and optional Docker public host/port mapping.
+- **Routing policies** define candidate node selection, failover, sticky sessions, and optional multi-hop chaining (`respectNodeDialer`).
+- **Independent accounts / credentials** bind each identity to a routing policy and automatically provision a strong password, UUID, and SS-2022 user keys so **multiple accounts on a single port** route independently and expand into separate subscription nodes.
+- **Subscriptions** package selected encrypted listeners and accounts into a token-gated `/c/gateway?token=...` endpoint compatible with Clash, Mihomo, Sing-box, V2Ray, and Surge.
+
+## Public relay mode (VLESS Reality / Shadowsocks / Hysteria2)
+
+To deploy SublinkPro as a front relay on a Docker public VPS:
+
+1. **Set the public host**: Open **System Settings → Proxy gateway → Listeners**, enter the default **Public host / domain** (or click **Use current host**), turn on **Enable proxy gateway**, and select **Save and apply**.
+2. **Create routing policies and accounts**:
+   - Create per-region or per-purpose policies under **Routing** (for example `japan` and `us-unlock`).
+   - Under **Access → Independent accounts**, create an account for each egress profile with an optional **Display / node label**. A strong password, UUID, and SS-2022 128/256-bit keys are provisioned automatically.
+3. **Create encrypted listeners**:
+   - Click **New listener**, choose a public encrypted protocol, and bind `0.0.0.0`:
+     - **VLESS Reality (TCP)**: Certificate-free; generates X25519 keys and Short IDs in one click and can share the same port number with UDP Hysteria2.
+     - **Shadowsocks (TCP + UDP)**: Recommends `2022-blake3-aes-128-gcm` or `2022-blake3-aes-256-gcm` for native multi-user routing and UDP relay.
+     - **Hysteria2 (QUIC / UDP)**: Supports one-click self-signed TLS certificates (with `pinSHA256` fingerprint) or custom PEM certificates, plus optional Salamander obfuscation and bandwidth limits.
+   - If Docker maps a different host port, fill in **Public mapped port**. Copy the generated TCP/UDP `ports:` snippet from the **Docker VPS port mapping helper** in **Overview**.
+4. **Export links or share a gateway subscription**:
+   - Click **Node links** on any encrypted listener to copy individual URIs or scan QR codes.
+   - Open **Subscriptions → New gateway subscription** to combine listeners and accounts, preview all expanded nodes live, and share `/c/gateway?token=...` (auto-detects client UA or accepts `&client=clash|mihomo|sing-box|v2ray|surge`).
+
+> [!NOTE]
+> Candidate selection automatically excludes outbound nodes matching the gateway's own enabled bind or public endpoints to prevent routing loops. Encrypted-only deployments do not require legacy shared SOCKS5 credentials.
+
+### One-click relay from the Nodes list
+
+When landing nodes are already imported in **Nodes**, you can provision a relay directly without manually creating routing profiles and accounts across settings tabs:
+
+1. Click **Quick relay** on a single node row (or mobile details panel), or multi-select landing nodes and click **Quick relay** in the batch toolbar.
+2. When multiple nodes are selected, they default to a **merged auto-routing pool** (`smart` load balancing + sticky sessions) and can be switched to **one relay per node**; default names follow `中转-<node>-<timestamp>` and can be customized inline.
+3. Choose existing enabled encrypted listeners (pre-selected by default) or expand **Also create a new encrypted listener** inline (keys and self-signed certificates are generated automatically). Submitting hot-reloads the gateway and displays the ready-to-copy client links, QR codes, and any new Docker `ports:` snippet right in the dialog.
+
+## Set up a local listener (SOCKS5 / HTTP / Mixed)
 
 1. As an administrator, open **System Settings → Proxy gateway**. The gateway starts disabled. Its initial SOCKS5 listener has the ID `default` and uses `127.0.0.1:1080`. You can edit it in place.
 2. Under **Access → Shared authentication**, turn on **Require username/password**. Set the shared username to `test` and choose a password. Use these proxy credentials in the client.

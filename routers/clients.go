@@ -16,6 +16,8 @@ func Clients(r *gin.Engine) {
 		// ClientsGroup.GET("/surge/:subname", api.GetSurge)
 		ClientsGroup.GET("/", api.GetClient)
 		ClientsGroup.HEAD("/", api.GetClient)
+		ClientsGroup.GET("/gateway", api.GetGatewaySubscriptionClient)
+		ClientsGroup.HEAD("/gateway", api.GetGatewaySubscriptionClient)
 	}
 
 }

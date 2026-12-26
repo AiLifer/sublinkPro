@@ -3,6 +3,7 @@ export { default as NodeDialog } from './NodeDialog';
 export { default as SpeedTestDialog } from './SpeedTestDialog';
 export { default as BatchGroupDialog } from './BatchGroupDialog';
 export { default as BatchDialerProxyDialog } from './BatchDialerProxyDialog';
+export { default as QuickRelayDialog } from './QuickRelayDialog';
 export { default as BatchTagDialog } from './BatchTagDialog';
 export { default as BatchRemoveTagDialog } from './BatchRemoveTagDialog';
 export { default as BatchSourceDialog } from './BatchSourceDialog';

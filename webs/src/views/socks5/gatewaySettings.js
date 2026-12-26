@@ -19,6 +19,8 @@ const defaultConfig = {
   stickySessionEnabled: false,
   stickySessionMode: 'client_ip',
   stickySessionTtlSeconds: 1800,
+  publicHost: '',
+  respectNodeDialer: false,
   healthCheckEnabled: false,
   healthCheckIntervalSeconds: 60,
   healthCheckTimeoutSeconds: 5,
@@ -56,6 +58,8 @@ export function settingsPayload(form) {
     stickySessionEnabled: Boolean(form.stickySessionEnabled),
     stickySessionMode: form.stickySessionMode,
     stickySessionTtlSeconds: Number(form.stickySessionTtlSeconds) || 1800,
+    publicHost: (form.publicHost || '').trim(),
+    respectNodeDialer: Boolean(form.respectNodeDialer),
     healthCheckEnabled: Boolean(form.healthCheckEnabled),
     healthCheckIntervalSeconds: Number(form.healthCheckIntervalSeconds) || 60,
     healthCheckTimeoutSeconds: Number(form.healthCheckTimeoutSeconds) || 5,
@@ -80,8 +84,22 @@ export const numericFields = {
   healthCheckTimeoutSeconds: { tab: 'monitor', section: 'probeSettings', min: 1, max: 30 }
 };
 
+export const ENCRYPTED_PROTOCOLS = new Set(['vless', 'shadowsocks', 'hysteria2']);
+
+export function isEncryptedProtocol(protocol) {
+  return ENCRYPTED_PROTOCOLS.has(String(protocol || '').toLowerCase());
+}
+
 export function requiresSharedCredentials(settings, listeners = []) {
-  return settings.requireAuth || listeners.some((listener) => listener.enabled && listener.requireAuth === true);
+  const enabledListeners = Array.isArray(listeners) ? listeners.filter((item) => item.enabled) : [];
+  if (enabledListeners.length > 0 && enabledListeners.every((item) => isEncryptedProtocol(item.protocol))) {
+    return false;
+  }
+  const hasLegacyRequiringAuth = enabledListeners.some(
+    (listener) => !isEncryptedProtocol(listener.protocol) && Boolean(listener.requireAuth ?? settings.requireAuth)
+  );
+  if (enabledListeners.length > 0) return hasLegacyRequiringAuth;
+  return Boolean(settings.requireAuth);
 }
 
 export function validateSettings(form, listeners) {

@@ -23,31 +23,67 @@ var (
 	accountsMu       sync.Mutex
 )
 
-// Account is an independently authenticated SOCKS5 identity bound to a routing profile.
+// Account is an independently authenticated gateway identity bound to a routing profile.
+// A single account carries protocol-compatible secrets (Password, UUID, SS-2022 PSKs)
+// so it can be exposed across VLESS Reality, Shadowsocks, Hysteria2, and SOCKS5/HTTP listeners.
 type Account struct {
-	ID        string `json:"id"`
-	Username  string `json:"username"`
-	Password  string `json:"-"`
-	ProfileID string `json:"profileId"`
-	Enabled   bool   `json:"enabled"`
+	ID           string `json:"id"`
+	Username     string `json:"username"`
+	DisplayName  string `json:"displayName,omitempty"`
+	Password     string `json:"-"`
+	UUID         string `json:"-"`
+	SS2022Key128 string `json:"-"`
+	SS2022Key256 string `json:"-"`
+	ProfileID    string `json:"profileId"`
+	Enabled      bool   `json:"enabled"`
+}
+
+func (a Account) EffectiveDisplayName() string {
+	if strings.TrimSpace(a.DisplayName) != "" {
+		return strings.TrimSpace(a.DisplayName)
+	}
+	if strings.TrimSpace(a.Username) != "" {
+		return strings.TrimSpace(a.Username)
+	}
+	return a.ID
 }
 
 type storedAccount struct {
-	ID                string `json:"id"`
-	Username          string `json:"username"`
-	EncryptedPassword string `json:"password"`
-	ProfileID         string `json:"profileId"`
-	Enabled           bool   `json:"enabled"`
+	ID                    string `json:"id"`
+	Username              string `json:"username"`
+	DisplayName           string `json:"displayName,omitempty"`
+	EncryptedPassword     string `json:"password"`
+	EncryptedUUID         string `json:"uuid,omitempty"`
+	EncryptedSS2022Key128 string `json:"ss2022Key128,omitempty"`
+	EncryptedSS2022Key256 string `json:"ss2022Key256,omitempty"`
+	ProfileID             string `json:"profileId"`
+	Enabled               bool   `json:"enabled"`
 }
 
-// PublicAccount is safe for API responses and never exposes the password.
+// PublicAccount is safe for API responses and never exposes raw secrets.
 type PublicAccount struct {
-	ID             string `json:"id"`
-	Username       string `json:"username"`
-	ProfileID      string `json:"profileId"`
-	Enabled        bool   `json:"enabled"`
-	HasPassword    bool   `json:"hasPassword"`
-	MaskedPassword string `json:"maskedPassword,omitempty"`
+	ID              string `json:"id"`
+	Username        string `json:"username"`
+	DisplayName     string `json:"displayName,omitempty"`
+	ProfileID       string `json:"profileId"`
+	Enabled         bool   `json:"enabled"`
+	HasPassword     bool   `json:"hasPassword"`
+	MaskedPassword  string `json:"maskedPassword,omitempty"`
+	HasUUID         bool   `json:"hasUuid"`
+	MaskedUUID      string `json:"maskedUuid,omitempty"`
+	HasSS2022Key128 bool   `json:"hasSs2022Key128"`
+	HasSS2022Key256 bool   `json:"hasSs2022Key256"`
+}
+
+func maskShortSecret(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) <= 8 {
+		return "••••••••"
+	}
+	return trimmed[:4] + "••••" + trimmed[len(trimmed)-4:]
 }
 
 func accountToPublic(account Account) PublicAccount {
@@ -56,15 +92,52 @@ func accountToPublic(account Account) PublicAccount {
 		masked = "••••••••"
 	}
 	return PublicAccount{
-		ID: account.ID, Username: account.Username, ProfileID: account.ProfileID, Enabled: account.Enabled,
+		ID: account.ID, Username: account.Username, DisplayName: account.DisplayName,
+		ProfileID: account.ProfileID, Enabled: account.Enabled,
 		HasPassword: account.Password != "", MaskedPassword: masked,
+		HasUUID: account.UUID != "", MaskedUUID: maskShortSecret(account.UUID),
+		HasSS2022Key128: account.SS2022Key128 != "",
+		HasSS2022Key256: account.SS2022Key256 != "",
 	}
+}
+
+func ensureAccountProtocolSecrets(account *Account) (bool, error) {
+	changed := false
+	if strings.TrimSpace(account.UUID) == "" {
+		uid, err := GenerateUUID()
+		if err != nil {
+			return false, err
+		}
+		account.UUID = uid
+		changed = true
+	}
+	if strings.TrimSpace(account.SS2022Key128) == "" {
+		key, err := GenerateSS2022Key(16)
+		if err != nil {
+			return false, err
+		}
+		account.SS2022Key128 = key
+		changed = true
+	}
+	if strings.TrimSpace(account.SS2022Key256) == "" {
+		key, err := GenerateSS2022Key(32)
+		if err != nil {
+			return false, err
+		}
+		account.SS2022Key256 = key
+		changed = true
+	}
+	return changed, nil
 }
 
 func normalizeAccountFields(account Account) (Account, error) {
 	account.ID = strings.ToLower(strings.TrimSpace(account.ID))
 	account.Username = strings.TrimSpace(account.Username)
+	account.DisplayName = strings.TrimSpace(account.DisplayName)
 	account.ProfileID = strings.ToLower(strings.TrimSpace(account.ProfileID))
+	account.UUID = strings.TrimSpace(account.UUID)
+	account.SS2022Key128 = strings.TrimSpace(account.SS2022Key128)
+	account.SS2022Key256 = strings.TrimSpace(account.SS2022Key256)
 	if account.ProfileID == "" {
 		account.ProfileID = defaultProfileID
 	}
@@ -74,11 +147,24 @@ func normalizeAccountFields(account Account) (Account, error) {
 	if account.Username == "" || len(account.Username) > 255 {
 		return account, errors.New("SOCKS5 account username must contain 1-255 bytes")
 	}
+	if len(account.DisplayName) > 64 {
+		return account, errors.New("gateway account display name must be at most 64 bytes")
+	}
 	if strings.ContainsAny(account.Username, "@\x00") {
 		return account, errors.New("SOCKS5 account username cannot contain @ or NUL")
 	}
 	if account.Password == "" || len(account.Password) > 255 {
 		return account, errors.New("SOCKS5 account password must contain 1-255 bytes")
+	}
+	if account.SS2022Key128 != "" {
+		if err := validateBase64KeyLength(account.SS2022Key128, 16); err != nil {
+			return account, fmt.Errorf("invalid SS-2022 128-bit user key: %w", err)
+		}
+	}
+	if account.SS2022Key256 != "" {
+		if err := validateBase64KeyLength(account.SS2022Key256, 32); err != nil {
+			return account, fmt.Errorf("invalid SS-2022 256-bit user key: %w", err)
+		}
 	}
 	return account, nil
 }
@@ -101,45 +187,124 @@ func normalizeAccount(base Config, account Account) (Account, error) {
 	return account, nil
 }
 
-func loadAccounts(base Config) ([]Account, error) {
+// loadAccountsRaw reads and decrypts persisted accounts without mutating storage.
+func loadAccountsRaw() ([]Account, bool, error) {
 	value, err := models.GetSetting(settingAccounts)
 	if err != nil || strings.TrimSpace(value) == "" {
-		return []Account{}, nil
+		return []Account{}, false, nil
 	}
 	var stored []storedAccount
 	if err := json.Unmarshal([]byte(value), &stored); err != nil {
-		return nil, fmt.Errorf("invalid SOCKS5 accounts: %w", err)
+		return nil, false, fmt.Errorf("invalid SOCKS5 accounts: %w", err)
 	}
 	if len(stored) > maxAccounts {
-		return nil, fmt.Errorf("SOCKS5 accounts exceed the limit of %d", maxAccounts)
+		return nil, false, fmt.Errorf("SOCKS5 accounts exceed the limit of %d", maxAccounts)
 	}
 	accounts := make([]Account, 0, len(stored))
 	seenIDs := make(map[string]struct{}, len(stored))
 	seenUsers := make(map[string]struct{}, len(stored))
+	needsSave := false
 	for _, item := range stored {
 		password, decryptErr := models.DecryptLocalSecret(item.EncryptedPassword)
 		if decryptErr != nil {
-			return nil, fmt.Errorf("decrypt SOCKS5 account %q password: %w", item.ID, decryptErr)
+			return nil, false, fmt.Errorf("decrypt SOCKS5 account %q password: %w", item.ID, decryptErr)
+		}
+		uid, err := decryptOptionalSecret(item.EncryptedUUID)
+		if err != nil {
+			return nil, false, fmt.Errorf("decrypt gateway account %q uuid: %w", item.ID, err)
+		}
+		k128, err := decryptOptionalSecret(item.EncryptedSS2022Key128)
+		if err != nil {
+			return nil, false, fmt.Errorf("decrypt gateway account %q ss2022Key128: %w", item.ID, err)
+		}
+		k256, err := decryptOptionalSecret(item.EncryptedSS2022Key256)
+		if err != nil {
+			return nil, false, fmt.Errorf("decrypt gateway account %q ss2022Key256: %w", item.ID, err)
 		}
 		account, normalizeErr := normalizeAccountFields(Account{
-			ID: item.ID, Username: item.Username, Password: password, ProfileID: item.ProfileID, Enabled: item.Enabled,
+			ID: item.ID, Username: item.Username, DisplayName: item.DisplayName,
+			Password: password, UUID: uid, SS2022Key128: k128, SS2022Key256: k256,
+			ProfileID: item.ProfileID, Enabled: item.Enabled,
 		})
 		if normalizeErr != nil {
-			return nil, fmt.Errorf("invalid SOCKS5 account %q: %w", item.ID, normalizeErr)
+			return nil, false, fmt.Errorf("invalid SOCKS5 account %q: %w", item.ID, normalizeErr)
+		}
+		backfilled, backfillErr := ensureAccountProtocolSecrets(&account)
+		if backfillErr != nil {
+			return nil, false, fmt.Errorf("generate protocol secrets for account %q: %w", item.ID, backfillErr)
+		}
+		if backfilled {
+			needsSave = true
 		}
 		usernameKey := strings.ToLower(account.Username)
 		if _, exists := seenIDs[account.ID]; exists {
-			return nil, fmt.Errorf("duplicate SOCKS5 account ID %q", account.ID)
+			return nil, false, fmt.Errorf("duplicate SOCKS5 account ID %q", account.ID)
 		}
 		if _, exists := seenUsers[usernameKey]; exists {
-			return nil, fmt.Errorf("duplicate SOCKS5 account username %q", account.Username)
+			return nil, false, fmt.Errorf("duplicate SOCKS5 account username %q", account.Username)
 		}
 		seenIDs[account.ID] = struct{}{}
 		seenUsers[usernameKey] = struct{}{}
 		accounts = append(accounts, account)
 	}
 	sort.Slice(accounts, func(i, j int) bool { return accounts[i].ID < accounts[j].ID })
+	return accounts, needsSave, nil
+}
+
+// loadAccountsLocked must be called while holding accountsMu.
+func loadAccountsLocked() ([]Account, error) {
+	accounts, needsSave, err := loadAccountsRaw()
+	if err != nil {
+		return nil, err
+	}
+	if needsSave {
+		if err := saveAccounts(accounts); err != nil {
+			return nil, fmt.Errorf("save backfilled gateway account secrets: %w", err)
+		}
+	}
 	return accounts, nil
+}
+
+func loadAccounts(_ Config) ([]Account, error) {
+	accounts, needsSave, err := loadAccountsRaw()
+	if err != nil {
+		return nil, err
+	}
+	if !needsSave {
+		return accounts, nil
+	}
+	// Serialize legacy backfill under accountsMu and re-read fresh storage so a concurrent
+	// Create/Update/Delete can never be overwritten by an older snapshot.
+	accountsMu.Lock()
+	defer accountsMu.Unlock()
+	return loadAccountsLocked()
+}
+
+func validateAccountsForEnabledListeners(base Config, accounts []Account) error {
+	listeners, err := LoadListeners(base)
+	if err != nil {
+		return err
+	}
+	for _, spec := range listeners {
+		if !spec.Enabled {
+			continue
+		}
+		handler, ok := getInboundProtocol(spec.Protocol)
+		if !ok {
+			continue
+		}
+		if err := handler.ValidateAccounts(spec, accounts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RestoreAccounts persists a previous account snapshot under accountsMu for rollback on reload failure.
+func RestoreAccounts(accounts []Account) error {
+	accountsMu.Lock()
+	defer accountsMu.Unlock()
+	return saveAccounts(accounts)
 }
 
 func saveAccounts(accounts []Account) error {
@@ -149,8 +314,22 @@ func saveAccounts(accounts []Account) error {
 		if err != nil {
 			return fmt.Errorf("encrypt SOCKS5 account %q password: %w", account.ID, err)
 		}
+		encUUID, err := encryptOptionalSecret(account.UUID)
+		if err != nil {
+			return fmt.Errorf("encrypt gateway account %q uuid: %w", account.ID, err)
+		}
+		encK128, err := encryptOptionalSecret(account.SS2022Key128)
+		if err != nil {
+			return fmt.Errorf("encrypt gateway account %q ss2022Key128: %w", account.ID, err)
+		}
+		encK256, err := encryptOptionalSecret(account.SS2022Key256)
+		if err != nil {
+			return fmt.Errorf("encrypt gateway account %q ss2022Key256: %w", account.ID, err)
+		}
 		stored = append(stored, storedAccount{
-			ID: account.ID, Username: account.Username, EncryptedPassword: encrypted,
+			ID: account.ID, Username: account.Username, DisplayName: account.DisplayName,
+			EncryptedPassword: encrypted, EncryptedUUID: encUUID,
+			EncryptedSS2022Key128: encK128, EncryptedSS2022Key256: encK256,
 			ProfileID: account.ProfileID, Enabled: account.Enabled,
 		})
 	}
@@ -159,6 +338,11 @@ func saveAccounts(accounts []Account) error {
 		return err
 	}
 	return models.SetSetting(settingAccounts, string(encoded))
+}
+
+// LoadAccounts returns all gateway accounts with decrypted secrets (internal/server use only).
+func LoadAccounts(base Config) ([]Account, error) {
+	return loadAccounts(base)
 }
 
 func ListAccounts(base Config) ([]PublicAccount, error) {
@@ -176,12 +360,22 @@ func ListAccounts(base Config) ([]PublicAccount, error) {
 func CreateAccount(base Config, input Account) (PublicAccount, error) {
 	accountsMu.Lock()
 	defer accountsMu.Unlock()
-	accounts, err := loadAccounts(base)
+	accounts, err := loadAccountsLocked()
 	if err != nil {
 		return PublicAccount{}, err
 	}
 	if len(accounts) >= maxAccounts {
 		return PublicAccount{}, fmt.Errorf("SOCKS5 accounts are limited to %d", maxAccounts)
+	}
+	if strings.TrimSpace(input.Password) == "" {
+		generated, genErr := GenerateStrongPassword(20)
+		if genErr != nil {
+			return PublicAccount{}, genErr
+		}
+		input.Password = generated
+	}
+	if _, genErr := ensureAccountProtocolSecrets(&input); genErr != nil {
+		return PublicAccount{}, genErr
 	}
 	normalized, err := normalizeAccount(base, input)
 	if err != nil {
@@ -194,9 +388,15 @@ func CreateAccount(base Config, input Account) (PublicAccount, error) {
 		if strings.EqualFold(account.Username, normalized.Username) {
 			return PublicAccount{}, errors.New("SOCKS5 account username already exists")
 		}
+		if normalized.UUID != "" && strings.EqualFold(account.UUID, normalized.UUID) {
+			return PublicAccount{}, errors.New("gateway account UUID already exists")
+		}
 	}
 	accounts = append(accounts, normalized)
 	sort.Slice(accounts, func(i, j int) bool { return accounts[i].ID < accounts[j].ID })
+	if err := validateAccountsForEnabledListeners(base, accounts); err != nil {
+		return PublicAccount{}, err
+	}
 	if err := saveAccounts(accounts); err != nil {
 		return PublicAccount{}, err
 	}
@@ -207,7 +407,7 @@ func UpdateAccount(base Config, id string, input Account, clearPassword bool) (P
 	accountsMu.Lock()
 	defer accountsMu.Unlock()
 	id = strings.ToLower(strings.TrimSpace(id))
-	accounts, err := loadAccounts(base)
+	accounts, err := loadAccountsLocked()
 	if err != nil {
 		return PublicAccount{}, err
 	}
@@ -228,6 +428,18 @@ func UpdateAccount(base Config, id string, input Account, clearPassword bool) (P
 	if input.Password == "" {
 		input.Password = accounts[index].Password
 	}
+	if strings.TrimSpace(input.UUID) == "" {
+		input.UUID = accounts[index].UUID
+	}
+	if strings.TrimSpace(input.SS2022Key128) == "" {
+		input.SS2022Key128 = accounts[index].SS2022Key128
+	}
+	if strings.TrimSpace(input.SS2022Key256) == "" {
+		input.SS2022Key256 = accounts[index].SS2022Key256
+	}
+	if _, genErr := ensureAccountProtocolSecrets(&input); genErr != nil {
+		return PublicAccount{}, genErr
+	}
 	normalized, err := normalizeAccount(base, input)
 	if err != nil {
 		return PublicAccount{}, err
@@ -236,8 +448,14 @@ func UpdateAccount(base Config, id string, input Account, clearPassword bool) (P
 		if i != index && strings.EqualFold(account.Username, normalized.Username) {
 			return PublicAccount{}, errors.New("SOCKS5 account username already exists")
 		}
+		if i != index && normalized.UUID != "" && strings.EqualFold(account.UUID, normalized.UUID) {
+			return PublicAccount{}, errors.New("gateway account UUID already exists")
+		}
 	}
 	accounts[index] = normalized
+	if err := validateAccountsForEnabledListeners(base, accounts); err != nil {
+		return PublicAccount{}, err
+	}
 	if err := saveAccounts(accounts); err != nil {
 		return PublicAccount{}, err
 	}
@@ -248,7 +466,7 @@ func DeleteAccount(base Config, id string) error {
 	accountsMu.Lock()
 	defer accountsMu.Unlock()
 	id = strings.ToLower(strings.TrimSpace(id))
-	accounts, err := loadAccounts(base)
+	accounts, err := loadAccountsLocked()
 	if err != nil {
 		return err
 	}
@@ -263,6 +481,9 @@ func DeleteAccount(base Config, id string) error {
 	}
 	if !found {
 		return errors.New("SOCKS5 account was not found")
+	}
+	if err := validateAccountsForEnabledListeners(base, result); err != nil {
+		return err
 	}
 	return saveAccounts(result)
 }
@@ -284,6 +505,7 @@ func RoutingProfileReferencedByAccount(base Config, profileID string) (bool, err
 type accountStore struct {
 	mu       sync.RWMutex
 	accounts map[string]Account
+	byIDMap  map[string]Account
 }
 
 func newAccountStore(base Config) (*accountStore, error) {
@@ -298,12 +520,29 @@ func newAccountStore(base Config) (*accountStore, error) {
 
 func (s *accountStore) replace(accounts []Account) {
 	mapped := make(map[string]Account, len(accounts))
+	byID := make(map[string]Account, len(accounts))
 	for _, account := range accounts {
 		mapped[account.Username] = account
+		byID[account.ID] = account
 	}
 	s.mu.Lock()
 	s.accounts = mapped
+	s.byIDMap = byID
 	s.mu.Unlock()
+}
+
+func (s *accountStore) byID(id string) (Account, bool) {
+	s.mu.RLock()
+	account, ok := s.byIDMap[strings.ToLower(strings.TrimSpace(id))]
+	s.mu.RUnlock()
+	return account, ok
+}
+
+func (s *accountStore) byUsername(username string) (Account, bool) {
+	s.mu.RLock()
+	account, ok := s.accounts[username]
+	s.mu.RUnlock()
+	return account, ok
 }
 
 func (s *accountStore) authenticate(username string, password []byte) (account Account, found bool, authenticated bool) {

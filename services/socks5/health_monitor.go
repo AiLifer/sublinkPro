@@ -111,16 +111,20 @@ func (m *Manager) collectHealth() (HealthSummary, map[nodeStateKey]listenerHealt
 		if schedule.NextSweepAt != nil && (summary.NextSweepAt == nil || schedule.NextSweepAt.Before(*summary.NextSweepAt)) {
 			summary.NextSweepAt = schedule.NextSweepAt
 		}
-		health := runtime.server.router.health
-		now := health.now()
-		health.mu.Lock()
-		for key, state := range health.states {
-			previous, found := nodes[key]
-			if !found || preferMonitoringHealth(*state, previous.state, now) {
-				nodes[key] = listenerHealthState{state: *state, listenerID: runtime.spec.ID, health: health}
+		for _, health := range []*nodeHealth{runtime.server.router.health, runtime.server.router.dialerHealth} {
+			if health == nil {
+				continue
 			}
+			now := health.now()
+			health.mu.Lock()
+			for key, state := range health.states {
+				previous, found := nodes[key]
+				if !found || preferMonitoringHealth(*state, previous.state, now) {
+					nodes[key] = listenerHealthState{state: *state, listenerID: runtime.spec.ID, health: health}
+				}
+			}
+			health.mu.Unlock()
 		}
-		health.mu.Unlock()
 	}
 	for key, node := range nodes {
 		if !node.useCurrentNode(key) {
@@ -267,10 +271,14 @@ func (s *Server) startHealthLoop(ctx context.Context) {
 }
 
 func (s *Server) triggerHealthProbe() (started bool, available bool) {
-	return s.triggerHealthProbeFor(nil, false)
+	return s.triggerHealthProbeForMode(nil, false, false)
 }
 
 func (s *Server) triggerHealthProbeFor(nodes []models.Node, partial bool) (started bool, available bool) {
+	return s.triggerHealthProbeForMode(nodes, false, partial)
+}
+
+func (s *Server) triggerHealthProbeForMode(nodes []models.Node, respectNodeDialer, partial bool) (started bool, available bool) {
 	s.healthSweep.mu.Lock()
 	if s.healthSweep.stopping || s.healthSweep.ctx == nil || s.healthSweep.ctx.Err() != nil {
 		s.healthSweep.mu.Unlock()
@@ -285,7 +293,15 @@ func (s *Server) triggerHealthProbeFor(nodes []models.Node, partial bool) (start
 	s.healthSweep.nextSweepAt = time.Time{}
 	s.healthSweep.done = make(chan struct{})
 	s.healthSweep.mu.Unlock()
-	go s.runHealthSweep(ctx, nodes, partial)
+	if partial {
+		if respectNodeDialer {
+			go s.runHealthSweepModes(ctx, nil, nodes, true)
+		} else {
+			go s.runHealthSweepModes(ctx, nodes, nil, true)
+		}
+	} else {
+		go s.runHealthSweepModes(ctx, nil, nil, false)
+	}
 	return true, true
 }
 
@@ -309,7 +325,16 @@ func (s *Server) stopHealthChecks() {
 	}
 }
 
+type healthProbeJob struct {
+	node              models.Node
+	respectNodeDialer bool
+}
+
 func (s *Server) runHealthSweep(ctx context.Context, nodes []models.Node, partial bool) {
+	s.runHealthSweepModes(ctx, nodes, nil, partial)
+}
+
+func (s *Server) runHealthSweepModes(ctx context.Context, directNodes, dialerNodes []models.Node, partial bool) {
 	defer func() {
 		now := time.Now()
 		s.healthSweep.mu.Lock()
@@ -326,63 +351,87 @@ func (s *Server) runHealthSweep(ctx context.Context, nodes []models.Node, partia
 	}()
 
 	if !partial {
-		nodes = s.allProfileCandidateNodes()
-		keys := newCandidateStateKeys(len(nodes))
-		s.router.collectStateKeys(nodes, keys)
-		if keys.resolve(nodes) {
-			s.router.rememberStateKeys(nodes, keys)
-		}
-		allowed := make(map[int]nodeStateKey, len(nodes))
-		for index, node := range nodes {
-			allowed[node.ID] = keys.values[index]
-		}
-		s.router.health.retain(allowed)
-		s.router.runtime.retain(allowed)
+		directNodes, dialerNodes = s.allProfileProbeTargets()
 	}
-	if len(nodes) == 0 {
+	totalJobs := len(directNodes) + len(dialerNodes)
+	if totalJobs == 0 {
 		return
 	}
-	jobs := make(chan models.Node)
+	if !partial {
+		allNodes := make([]models.Node, 0, totalJobs)
+		allNodes = append(allNodes, directNodes...)
+		allNodes = append(allNodes, dialerNodes...)
+		keys := newCandidateStateKeys(len(allNodes))
+		s.router.collectStateKeys(allNodes, keys)
+		if keys.resolve(allNodes) {
+			s.router.rememberStateKeys(allNodes, keys)
+		}
+		directAllowed := make(map[int]nodeStateKey, len(directNodes))
+		for index, node := range directNodes {
+			directAllowed[node.ID] = keys.values[index]
+		}
+		dialerAllowed := make(map[int]nodeStateKey, len(dialerNodes))
+		for index, node := range dialerNodes {
+			dialerAllowed[node.ID] = keys.values[len(directNodes)+index]
+		}
+		allAllowed := make(map[int]nodeStateKey, len(allNodes))
+		for index, node := range allNodes {
+			allAllowed[node.ID] = keys.values[index]
+		}
+		s.router.health.retain(directAllowed)
+		if s.router.dialerHealth != nil {
+			s.router.dialerHealth.retain(dialerAllowed)
+		}
+		s.router.runtime.retain(allAllowed)
+	}
+	jobs := make(chan healthProbeJob)
 	var wg sync.WaitGroup
 	workers := healthProbeConcurrency
-	if len(nodes) < workers {
-		workers = len(nodes)
+	if totalJobs < workers {
+		workers = totalJobs
 	}
 	wg.Add(workers)
 	for range workers {
 		go func() {
 			defer wg.Done()
-			for node := range jobs {
+			for job := range jobs {
 				if ctx.Err() != nil {
 					return
 				}
-				s.router.health.markChecking(node)
+				health := s.router.healthFor(job.respectNodeDialer)
+				health.markChecking(job.node)
 				probeCtx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.HealthCheckTimeoutSeconds)*time.Second)
-				latency, probeErr := s.healthProbe(probeCtx, node, time.Duration(s.cfg.HealthCheckTimeoutSeconds)*time.Second)
+				probeCtx = context.WithValue(probeCtx, respectNodeDialerKey{}, job.respectNodeDialer)
+				latency, probeErr := s.healthProbe(probeCtx, job.node, time.Duration(s.cfg.HealthCheckTimeoutSeconds)*time.Second)
 				cancel()
 				if probeErr != nil {
-					s.router.health.recordProbeFailureReason(node, time.Duration(s.cfg.FailureCooldownSeconds)*time.Second, s.sanitizeProbeError(node, probeErr))
+					health.recordProbeFailureReason(job.node, time.Duration(s.cfg.FailureCooldownSeconds)*time.Second, s.sanitizeProbeError(job.node, probeErr))
 					continue
 				}
-				s.router.health.recordProbeSuccess(node, latency)
+				health.recordProbeSuccess(job.node, latency)
 			}
 		}()
 	}
-	for _, node := range nodes {
-		select {
-		case <-ctx.Done():
-			close(jobs)
-			wg.Wait()
-			return
-		case jobs <- node:
+	enqueue := func(nodes []models.Node, respectDialer bool) bool {
+		for _, node := range nodes {
+			select {
+			case <-ctx.Done():
+				return false
+			case jobs <- healthProbeJob{node: node, respectNodeDialer: respectDialer}:
+			}
 		}
+		return true
+	}
+	if enqueue(directNodes, false) {
+		enqueue(dialerNodes, true)
 	}
 	close(jobs)
 	wg.Wait()
 }
 
 func (s *Server) defaultHealthProbe(ctx context.Context, node models.Node, _ time.Duration) (latency int, err error) {
-	if s.pool == nil {
+	pool := s.poolForContext(ctx)
+	if pool == nil {
 		return 0, errors.New("SOCKS5 health probe is unavailable for the configured dialer")
 	}
 	defer func() {
@@ -391,7 +440,7 @@ func (s *Server) defaultHealthProbe(ctx context.Context, node models.Node, _ tim
 			err = errors.New("SOCKS5 health probe failed unexpectedly")
 		}
 	}()
-	proxy, lease, err := s.pool.acquire(node)
+	proxy, lease, err := pool.acquire(node)
 	if err != nil {
 		return 0, err
 	}

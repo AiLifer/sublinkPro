@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import Alert from '@mui/material/Alert';
@@ -14,6 +14,7 @@ import DialogContent from '@mui/material/DialogContent';
 import DialogTitle from '@mui/material/DialogTitle';
 import FormControl from '@mui/material/FormControl';
 import FormControlLabel from '@mui/material/FormControlLabel';
+import InputAdornment from '@mui/material/InputAdornment';
 import InputLabel from '@mui/material/InputLabel';
 import MenuItem from '@mui/material/MenuItem';
 import Select from '@mui/material/Select';
@@ -21,16 +22,33 @@ import Stack from '@mui/material/Stack';
 import Switch from '@mui/material/Switch';
 import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
+import AutoFixHighOutlined from '@mui/icons-material/AutoFixHighOutlined';
 
 import {
   createSocks5Account,
   deleteSocks5Account,
+  generateGatewayKey,
   getSocks5Accounts,
   getSocks5RoutingProfiles,
   updateSocks5Account
 } from 'api/proxyGateway';
 
-const emptyAccount = { id: '', username: '', password: '', profileId: 'default', enabled: true, hasPassword: false };
+const emptyAccount = {
+  id: '',
+  username: '',
+  displayName: '',
+  password: '',
+  uuid: '',
+  ss2022Key128: '',
+  ss2022Key256: '',
+  profileId: 'default',
+  enabled: true,
+  hasPassword: false,
+  hasUuid: false,
+  maskedUuid: '',
+  hasSs2022Key128: false,
+  hasSs2022Key256: false
+};
 
 function errorMessage(t, error) {
   const response = error.response?.data;
@@ -49,6 +67,8 @@ export default function Socks5Accounts({ showMessage, onChanged }) {
   const [editingID, setEditingID] = useState('');
   const [form, setForm] = useState(emptyAccount);
   const [saving, setSaving] = useState(false);
+  const [generating, setGenerating] = useState('');
+  const dialogSessionRef = useRef(0);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -69,15 +89,47 @@ export default function Socks5Accounts({ showMessage, onChanged }) {
   }, [load]);
 
   const openCreate = () => {
+    dialogSessionRef.current += 1;
+    setGenerating('');
     setEditingID('');
     setForm(emptyAccount);
     setDialogOpen(true);
   };
 
   const openEdit = (account) => {
+    dialogSessionRef.current += 1;
+    setGenerating('');
     setEditingID(account.id);
-    setForm({ ...emptyAccount, ...account, password: '' });
+    setForm({ ...emptyAccount, ...account, password: '', uuid: '', ss2022Key128: '', ss2022Key256: '' });
     setDialogOpen(true);
+  };
+
+  const closeDialog = () => {
+    if (saving) return;
+    dialogSessionRef.current += 1;
+    setGenerating('');
+    setDialogOpen(false);
+  };
+
+  const runKeygen = async (type, field, responseKey) => {
+    const session = dialogSessionRef.current;
+    setGenerating(type);
+    try {
+      const response = await generateGatewayKey({ type });
+      if (dialogSessionRef.current !== session) return;
+      const value = response.data?.[responseKey] || '';
+      if (value) {
+        setForm((previous) => ({ ...previous, [field]: value }));
+      }
+    } catch (error) {
+      if (dialogSessionRef.current === session) {
+        showMessage(errorMessage(t, error), 'error');
+      }
+    } finally {
+      if (dialogSessionRef.current === session) {
+        setGenerating('');
+      }
+    }
   };
 
   const save = async () => {
@@ -85,7 +137,11 @@ export default function Socks5Accounts({ showMessage, onChanged }) {
     const payload = {
       id: form.id.trim().toLowerCase(),
       username: form.username.trim(),
+      displayName: form.displayName.trim(),
       password: form.password,
+      uuid: form.uuid.trim(),
+      ss2022Key128: form.ss2022Key128.trim(),
+      ss2022Key256: form.ss2022Key256.trim(),
       profileId: form.profileId,
       enabled: Boolean(form.enabled)
     };
@@ -120,7 +176,7 @@ export default function Socks5Accounts({ showMessage, onChanged }) {
 
   const idValid = /^[a-z0-9][a-z0-9_-]{0,31}$/.test(form.id.trim().toLowerCase());
   const usernameValid = form.username.trim().length > 0 && !form.username.includes('@') && !form.username.includes('\0');
-  const invalid = (!editingID && !idValid) || !usernameValid || (!editingID && !form.password) || !form.profileId;
+  const invalid = (!editingID && !idValid) || !usernameValid || !form.profileId;
 
   return (
     <>
@@ -170,8 +226,8 @@ export default function Socks5Accounts({ showMessage, onChanged }) {
                   <Stack direction={{ xs: 'column', md: 'row' }} spacing={1.5} alignItems={{ md: 'center' }}>
                     <Box sx={{ flex: 1, minWidth: 0 }}>
                       <Stack direction="row" spacing={1} alignItems="center" useFlexGap flexWrap="wrap">
-                        <Typography variant="subtitle1">{account.username}</Typography>
-                        <Chip size="small" label={account.id} />
+                        <Typography variant="subtitle1">{account.displayName || account.username}</Typography>
+                        <Chip size="small" label={account.username} variant="outlined" />
                         <Chip
                           size="small"
                           color={account.enabled ? 'success' : 'default'}
@@ -186,9 +242,21 @@ export default function Socks5Accounts({ showMessage, onChanged }) {
                           }
                         />
                       </Stack>
-                      <Typography variant="body2" color="text.secondary">
-                        {t(account.hasPassword ? 'settings.socks5.accounts.passwordSaved' : 'settings.socks5.accounts.passwordMissing')}
-                      </Typography>
+                      <Stack direction="row" spacing={1} alignItems="center" useFlexGap flexWrap="wrap" sx={{ mt: 0.75 }}>
+                        <Typography variant="caption" color="text.secondary">
+                          ID: {account.id}
+                        </Typography>
+                        {account.hasUuid && (
+                          <Chip
+                            size="small"
+                            variant="outlined"
+                            label={`UUID ${account.maskedUuid || '✓'}`}
+                            sx={{ fontFamily: 'monospace' }}
+                          />
+                        )}
+                        {account.hasPassword && <Chip size="small" variant="outlined" label="HY2 / SOCKS5" />}
+                        {account.hasSs2022Key128 && account.hasSs2022Key256 && <Chip size="small" variant="outlined" label="SS-2022" />}
+                      </Stack>
                     </Box>
                     <Stack direction="row" spacing={1}>
                       <Button size="small" disabled={loading || Boolean(deleting)} onClick={() => openEdit(account)}>
@@ -206,21 +274,32 @@ export default function Socks5Accounts({ showMessage, onChanged }) {
         </CardContent>
       </Card>
 
-      <Dialog open={dialogOpen} onClose={() => !saving && setDialogOpen(false)} fullWidth maxWidth="sm">
+      <Dialog open={dialogOpen} onClose={closeDialog} fullWidth maxWidth="sm">
         <DialogTitle>{t(editingID ? 'settings.socks5.accounts.editTitle' : 'settings.socks5.accounts.createTitle')}</DialogTitle>
         <DialogContent dividers>
           <Stack spacing={2} sx={{ mt: 1 }}>
             <Typography variant="body2" color="text.secondary">
-              {t('settings.socks5.page.applyImmediately')}
+              {t('settings.socks5.accounts.multiProtocolHint')}
             </Typography>
-            <TextField
-              label={t('settings.socks5.accounts.id')}
-              value={form.id}
-              disabled={Boolean(editingID)}
-              onChange={(event) => setForm((previous) => ({ ...previous, id: event.target.value.toLowerCase() }))}
-              helperText={t('settings.socks5.accounts.idHelper')}
-              error={!editingID && form.id !== '' && !idValid}
-            />
+            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}>
+              <TextField
+                fullWidth
+                label={t('settings.socks5.accounts.id')}
+                value={form.id}
+                disabled={Boolean(editingID)}
+                onChange={(event) => setForm((previous) => ({ ...previous, id: event.target.value.toLowerCase() }))}
+                helperText={t('settings.socks5.accounts.idHelper')}
+                error={!editingID && form.id !== '' && !idValid}
+              />
+              <TextField
+                fullWidth
+                label={t('settings.socks5.accounts.displayName')}
+                placeholder={t('settings.socks5.accounts.displayNamePlaceholder')}
+                value={form.displayName}
+                onChange={(event) => setForm((previous) => ({ ...previous, displayName: event.target.value }))}
+                helperText={t('settings.socks5.accounts.displayNameHelper')}
+              />
+            </Stack>
             <TextField
               label={t('settings.socks5.accounts.username')}
               value={form.username}
@@ -229,13 +308,6 @@ export default function Socks5Accounts({ showMessage, onChanged }) {
                 form.username.includes(':') ? 'settings.socks5.form.httpUsernameWarning' : 'settings.socks5.accounts.usernameHelper'
               )}
               error={form.username !== '' && !usernameValid}
-            />
-            <TextField
-              type="password"
-              label={t('settings.socks5.accounts.password')}
-              value={form.password}
-              onChange={(event) => setForm((previous) => ({ ...previous, password: event.target.value }))}
-              helperText={t(editingID ? 'settings.socks5.accounts.passwordEditHelper' : 'settings.socks5.accounts.passwordCreateHelper')}
             />
             <FormControl fullWidth>
               <InputLabel id="gateway-account-profile-label">{t('settings.socks5.accounts.profile')}</InputLabel>
@@ -249,11 +321,76 @@ export default function Socks5Accounts({ showMessage, onChanged }) {
                   .filter((profile) => profile.enabled)
                   .map((profile) => (
                     <MenuItem key={profile.id} value={profile.id}>
-                      {profile.isDefault ? t('settings.socks5.profiles.default') : profile.name}
+                      {profile.id === 'default' ? t('settings.socks5.profiles.default') : `${profile.name} (${profile.id})`}
                     </MenuItem>
                   ))}
               </Select>
             </FormControl>
+            <TextField
+              type="password"
+              label={t('settings.socks5.accounts.password')}
+              value={form.password}
+              onChange={(event) => setForm((previous) => ({ ...previous, password: event.target.value }))}
+              helperText={t(editingID ? 'settings.socks5.accounts.passwordEditHelper' : 'settings.socks5.accounts.passwordAutoHelper')}
+              slotProps={{
+                input: {
+                  endAdornment: (
+                    <InputAdornment position="end">
+                      <Button
+                        size="small"
+                        disabled={Boolean(generating)}
+                        startIcon={<AutoFixHighOutlined fontSize="small" />}
+                        onClick={() => runKeygen('password', 'password', 'password')}
+                      >
+                        {t('settings.socks5.listeners.generate')}
+                      </Button>
+                    </InputAdornment>
+                  )
+                }
+              }}
+            />
+            <TextField
+              label={t('settings.socks5.accounts.uuid')}
+              placeholder={editingID && form.maskedUuid ? form.maskedUuid : t('settings.socks5.accounts.autoGeneratedPlaceholder')}
+              value={form.uuid}
+              onChange={(event) => setForm((previous) => ({ ...previous, uuid: event.target.value }))}
+              helperText={t('settings.socks5.accounts.uuidHelper')}
+              slotProps={{
+                input: {
+                  sx: { fontFamily: 'monospace' },
+                  endAdornment: (
+                    <InputAdornment position="end">
+                      <Button
+                        size="small"
+                        disabled={Boolean(generating)}
+                        startIcon={<AutoFixHighOutlined fontSize="small" />}
+                        onClick={() => runKeygen('uuid', 'uuid', 'uuid')}
+                      >
+                        {t('settings.socks5.listeners.generate')}
+                      </Button>
+                    </InputAdornment>
+                  )
+                }
+              }}
+            />
+            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
+              <Button
+                size="small"
+                variant="outlined"
+                disabled={Boolean(generating)}
+                onClick={() => runKeygen('ss2022_128', 'ss2022Key128', 'key')}
+              >
+                {form.ss2022Key128 ? t('settings.socks5.accounts.ss2022Key128Pending') : t('settings.socks5.accounts.rotateSs2022Key128')}
+              </Button>
+              <Button
+                size="small"
+                variant="outlined"
+                disabled={Boolean(generating)}
+                onClick={() => runKeygen('ss2022_256', 'ss2022Key256', 'key')}
+              >
+                {form.ss2022Key256 ? t('settings.socks5.accounts.ss2022Key256Pending') : t('settings.socks5.accounts.rotateSs2022Key256')}
+              </Button>
+            </Stack>
             <FormControlLabel
               control={
                 <Switch
@@ -266,10 +403,10 @@ export default function Socks5Accounts({ showMessage, onChanged }) {
           </Stack>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setDialogOpen(false)} disabled={saving}>
+          <Button onClick={closeDialog} disabled={saving}>
             {t('common.cancel')}
           </Button>
-          <Button variant="contained" onClick={save} disabled={saving || invalid}>
+          <Button variant="contained" onClick={save} disabled={saving || Boolean(generating) || invalid}>
             {saving ? t('common.saving') : t('common.save')}
           </Button>
         </DialogActions>

@@ -27,23 +27,40 @@ var (
 	listenersMu       sync.Mutex
 )
 
-// ListenerSpec describes one TCP proxy inbound endpoint. Authentication credentials
-// remain shared with the legacy gateway and the independent account store.
+// ListenerSpec describes one proxy inbound endpoint (local SOCKS5/HTTP/Mixed or
+// public encrypted VLESS Reality / Shadowsocks / Hysteria2).
 type ListenerSpec struct {
-	Protocol         string `json:"protocol"`
-	ID               string `json:"id"`
-	Enabled          bool   `json:"enabled"`
-	ListenAddress    string `json:"listenAddress"`
-	Port             int    `json:"port"`
-	DefaultProfileID string `json:"defaultProfileId"`
-	RequireAuth      *bool  `json:"requireAuth,omitempty"`
+	Protocol          string                  `json:"protocol"`
+	ID                string                  `json:"id"`
+	Enabled           bool                    `json:"enabled"`
+	ListenAddress     string                  `json:"listenAddress"`
+	Port              int                     `json:"port"`
+	PublicHost        string                  `json:"publicHost,omitempty"`
+	PublicPort        int                     `json:"publicPort,omitempty"`
+	NodeNamePrefix    string                  `json:"nodeNamePrefix,omitempty"`
+	DefaultProfileID  string                  `json:"defaultProfileId"`
+	RequireAuth       *bool                   `json:"requireAuth,omitempty"`
+	AllowedAccountIDs []string                `json:"allowedAccountIds,omitempty"`
+	ProtocolOptions   ListenerProtocolOptions `json:"protocolOptions,omitempty"`
 }
 
 type ListenerStatus struct {
 	ListenerSpec
-	Running              bool   `json:"running"`
-	BoundAddress         string `json:"boundAddress,omitempty"`
-	EffectiveRequireAuth *bool  `json:"effectiveRequireAuth,omitempty"`
+	Running              bool                `json:"running"`
+	BoundAddress         string              `json:"boundAddress,omitempty"`
+	EffectiveRequireAuth *bool               `json:"effectiveRequireAuth,omitempty"`
+	EffectivePublicHost  string              `json:"effectivePublicHost,omitempty"`
+	EffectivePublicPort  int                 `json:"effectivePublicPort,omitempty"`
+	Transports           []TransportProtocol `json:"transports,omitempty"`
+	ExpandedNodeCount    int                 `json:"expandedNodeCount"`
+}
+
+// SanitizeListenerSpec removes encrypted/plaintext secrets from a listener before returning it via API.
+func SanitizeListenerSpec(spec ListenerSpec) ListenerSpec {
+	out := spec
+	out.AllowedAccountIDs = append([]string{}, spec.AllowedAccountIDs...)
+	out.ProtocolOptions = sanitizeListenerProtocolOptions(spec.Protocol, spec.ProtocolOptions)
+	return out
 }
 
 func legacyListener(base Config) ListenerSpec {
@@ -62,10 +79,13 @@ func normalizeInboundProtocol(value string) (string, error) {
 	case ProtocolSOCKS5, ProtocolHTTP, ProtocolMixed:
 		return value, nil
 	}
-	return "", errors.New("listener protocol must be socks5, http, or mixed")
+	if IsMihomoInboundProtocol(value) {
+		return value, nil
+	}
+	return "", errors.New("listener protocol must be socks5, http, mixed, vless, shadowsocks, or hysteria2")
 }
 
-func normalizeListener(base Config, input ListenerSpec) (ListenerSpec, error) {
+func normalizeListenerWithExisting(base Config, input ListenerSpec, existing *ListenerSpec) (ListenerSpec, error) {
 	protocol, err := normalizeInboundProtocol(input.Protocol)
 	if err != nil {
 		return input, err
@@ -73,15 +93,31 @@ func normalizeListener(base Config, input ListenerSpec) (ListenerSpec, error) {
 	input.Protocol = protocol
 	input.ID = strings.ToLower(strings.TrimSpace(input.ID))
 	input.ListenAddress = strings.TrimSpace(input.ListenAddress)
+	input.PublicHost = strings.TrimSpace(input.PublicHost)
+	input.NodeNamePrefix = strings.TrimSpace(input.NodeNamePrefix)
 	input.DefaultProfileID = strings.ToLower(strings.TrimSpace(input.DefaultProfileID))
+	input.AllowedAccountIDs = normalizeStringList(input.AllowedAccountIDs, strings.ToLower, strings.ToLower)
 	if !listenerIDPattern.MatchString(input.ID) {
 		return input, errors.New("SOCKS5 listener ID must start with a letter or digit and contain only lowercase letters, digits, underscores, or hyphens")
 	}
 	if input.ListenAddress == "" {
-		input.ListenAddress = defaultListenAddress
+		if IsMihomoInboundProtocol(protocol) {
+			input.ListenAddress = "0.0.0.0"
+		} else {
+			input.ListenAddress = defaultListenAddress
+		}
 	}
 	if input.Port < 1 || input.Port > 65535 {
 		return input, errors.New("SOCKS5 listener port must be between 1 and 65535")
+	}
+	if input.PublicPort < 0 || input.PublicPort > 65535 {
+		return input, errors.New("listener public port must be between 0 and 65535")
+	}
+	if len(input.PublicHost) > 255 {
+		return input, errors.New("listener public host must be at most 255 bytes")
+	}
+	if len(input.NodeNamePrefix) > 64 {
+		return input, errors.New("listener node name prefix must be at most 64 bytes")
 	}
 	if input.DefaultProfileID == "" {
 		input.DefaultProfileID = defaultProfileID
@@ -93,6 +129,23 @@ func normalizeListener(base Config, input ListenerSpec) (ListenerSpec, error) {
 	if _, _, ok := profiles.resolve(input.DefaultProfileID); !ok {
 		return input, errors.New("SOCKS5 listener default routing profile was not found or is disabled")
 	}
+	if IsMihomoInboundProtocol(protocol) {
+		// Encrypted public protocols always authenticate via user credentials (UUID/PSK/password).
+		reqAuth := true
+		input.RequireAuth = &reqAuth
+		var existingOpts *ListenerProtocolOptions
+		if existing != nil && existing.Protocol == protocol {
+			existingOpts = &existing.ProtocolOptions
+		}
+		normalizedOpts, optErr := normalizeListenerProtocolOptions(protocol, input.ProtocolOptions, existingOpts)
+		if optErr != nil {
+			return input, optErr
+		}
+		input.ProtocolOptions = normalizedOpts
+		return input, nil
+	}
+
+	input.ProtocolOptions = ListenerProtocolOptions{}
 	requireAuth := base.RequireAuth
 	if input.RequireAuth != nil {
 		requireAuth = *input.RequireAuth
@@ -101,6 +154,10 @@ func normalizeListener(base Config, input ListenerSpec) (ListenerSpec, error) {
 		return input, errors.New("SOCKS5 authentication can only be disabled on a loopback listen address")
 	}
 	return input, nil
+}
+
+func normalizeListener(base Config, input ListenerSpec) (ListenerSpec, error) {
+	return normalizeListenerWithExisting(base, input, nil)
 }
 
 func normalizeListeners(base Config, listeners []ListenerSpec) ([]ListenerSpec, error) {
@@ -118,12 +175,15 @@ func normalizeListeners(base Config, listeners []ListenerSpec) ([]ListenerSpec, 
 		if _, exists := seenIDs[normalized.ID]; exists {
 			return nil, fmt.Errorf("duplicate SOCKS5 listener ID %q", normalized.ID)
 		}
-		endpoint := strings.ToLower(net.JoinHostPort(normalized.ListenAddress, strconv.Itoa(normalized.Port)))
 		if normalized.Enabled {
-			if _, exists := seenEndpoints[endpoint]; exists {
-				return nil, fmt.Errorf("duplicate SOCKS5 listener endpoint %q", endpoint)
+			addrPort := strings.ToLower(net.JoinHostPort(normalized.ListenAddress, strconv.Itoa(normalized.Port)))
+			for _, transport := range listenerTransports(normalized) {
+				endpoint := string(transport) + "://" + addrPort
+				if _, exists := seenEndpoints[endpoint]; exists {
+					return nil, fmt.Errorf("duplicate SOCKS5 listener endpoint %q", endpoint)
+				}
+				seenEndpoints[endpoint] = struct{}{}
 			}
-			seenEndpoints[endpoint] = struct{}{}
 		}
 		seenIDs[normalized.ID] = struct{}{}
 		result = append(result, normalized)
@@ -141,6 +201,15 @@ func LoadListeners(base Config) ([]ListenerSpec, error) {
 	if err := json.Unmarshal([]byte(value), &listeners); err != nil {
 		return nil, fmt.Errorf("invalid SOCKS5 listeners: %w", err)
 	}
+	for i := range listeners {
+		if IsMihomoInboundProtocol(listeners[i].Protocol) {
+			decrypted, decErr := decryptListenerProtocolOptions(listeners[i].Protocol, listeners[i].ProtocolOptions)
+			if decErr != nil {
+				return nil, fmt.Errorf("decrypt listener %q protocol secrets: %w", listeners[i].ID, decErr)
+			}
+			listeners[i].ProtocolOptions = decrypted
+		}
+	}
 	return normalizeListeners(base, listeners)
 }
 
@@ -149,7 +218,18 @@ func SaveListeners(base Config, listeners []ListenerSpec) ([]ListenerSpec, error
 	if err != nil {
 		return nil, err
 	}
-	encoded, err := json.Marshal(normalized)
+	stored := make([]ListenerSpec, len(normalized))
+	for i, item := range normalized {
+		stored[i] = item
+		if IsMihomoInboundProtocol(item.Protocol) {
+			encrypted, encErr := encryptListenerProtocolOptions(item.Protocol, item.ProtocolOptions)
+			if encErr != nil {
+				return nil, fmt.Errorf("encrypt listener %q protocol secrets: %w", item.ID, encErr)
+			}
+			stored[i].ProtocolOptions = encrypted
+		}
+	}
+	encoded, err := json.Marshal(stored)
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +239,17 @@ func SaveListeners(base Config, listeners []ListenerSpec) ([]ListenerSpec, error
 	return normalized, nil
 }
 
-func ListListeners(base Config) ([]ListenerSpec, error) { return LoadListeners(base) }
+func ListListeners(base Config) ([]ListenerSpec, error) {
+	listeners, err := LoadListeners(base)
+	if err != nil {
+		return nil, err
+	}
+	sanitized := make([]ListenerSpec, 0, len(listeners))
+	for _, item := range listeners {
+		sanitized = append(sanitized, SanitizeListenerSpec(item))
+	}
+	return sanitized, nil
+}
 
 func CreateListener(base Config, input ListenerSpec) (ListenerSpec, error) {
 	listenersMu.Lock()
@@ -171,7 +261,7 @@ func CreateListener(base Config, input ListenerSpec) (ListenerSpec, error) {
 	if len(listeners) >= maxListeners {
 		return input, fmt.Errorf("SOCKS5 listeners are limited to %d", maxListeners)
 	}
-	normalized, err := normalizeListener(base, input)
+	normalized, err := normalizeListenerWithExisting(base, input, nil)
 	if err != nil {
 		return input, err
 	}
@@ -179,7 +269,7 @@ func CreateListener(base Config, input ListenerSpec) (ListenerSpec, error) {
 	if _, err := SaveListeners(base, listeners); err != nil {
 		return input, err
 	}
-	return normalized, nil
+	return SanitizeListenerSpec(normalized), nil
 }
 
 func UpdateListener(base Config, id string, input ListenerSpec) (ListenerSpec, error) {
@@ -191,25 +281,50 @@ func UpdateListener(base Config, id string, input ListenerSpec) (ListenerSpec, e
 		return input, err
 	}
 	input.ID = id
-	normalized, err := normalizeListener(base, input)
-	if err != nil {
-		return input, err
-	}
-	found := false
+	index := -1
 	for i := range listeners {
 		if listeners[i].ID == id {
-			listeners[i] = normalized
-			found = true
+			index = i
 			break
 		}
 	}
-	if !found {
+	if index < 0 {
 		return input, errors.New("SOCKS5 listener was not found")
 	}
+	normalized, err := normalizeListenerWithExisting(base, input, &listeners[index])
+	if err != nil {
+		return input, err
+	}
+	listeners[index] = normalized
 	if _, err := SaveListeners(base, listeners); err != nil {
 		return input, err
 	}
-	return normalized, nil
+	return SanitizeListenerSpec(normalized), nil
+}
+
+// BuildDockerPortMappings computes the Docker port publish list (TCP/UDP) needed
+// for all enabled listeners so Docker VPS deployments don't miss UDP mappings.
+func BuildDockerPortMappings(base Config, listeners []ListenerSpec) []DockerPortMapping {
+	mappings := make([]DockerPortMapping, 0, len(listeners)*2)
+	for _, spec := range listeners {
+		if !spec.Enabled {
+			continue
+		}
+		_, hostPort := ResolveEffectivePublicEndpoint(base, spec)
+		for _, transport := range listenerTransports(spec) {
+			entry := fmt.Sprintf("%d:%d/%s", hostPort, spec.Port, transport)
+			mappings = append(mappings, DockerPortMapping{
+				ListenerID:    spec.ID,
+				Protocol:      spec.Protocol,
+				Transport:     transport,
+				ContainerPort: spec.Port,
+				HostPort:      hostPort,
+				ComposeEntry:  entry,
+				DockerFlag:    "-p " + entry,
+			})
+		}
+	}
+	return mappings
 }
 
 func DeleteListener(base Config, id string) error {
@@ -256,6 +371,10 @@ func listenerConfig(base Config, spec ListenerSpec) (Config, error) {
 	cfg.Port = spec.Port
 	if spec.RequireAuth != nil {
 		cfg.RequireAuth = *spec.RequireAuth
+	}
+	if IsMihomoInboundProtocol(spec.Protocol) {
+		cfg.RequireAuth = true
+		return normalizeGatewayConfig(cfg, true)
 	}
 	return NormalizeConfig(cfg)
 }

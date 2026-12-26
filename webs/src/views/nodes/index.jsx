@@ -59,6 +59,7 @@ import {
   NodeCheckProfilesDrawer,
   BatchGroupDialog,
   BatchDialerProxyDialog,
+  QuickRelayDialog,
   BatchTagDialog,
   BatchRemoveTagDialog,
   BatchSourceDialog,
@@ -87,7 +88,7 @@ const DEFAULT_COLUMN_WIDTHS = {
   delay: 130,
   speed: 130,
   ipFeatures: 240,
-  actions: 140
+  actions: 196
 };
 
 // ==============================|| 节点管理 ||============================== //
@@ -279,6 +280,10 @@ export default function NodeList() {
   // 批量修改前置代理
   const [batchDialerProxyDialogOpen, setBatchDialerProxyDialogOpen] = useState(false);
   const [batchDialerProxyValue, setBatchDialerProxyValue] = useState({});
+
+  // 一键创建前置中转
+  const [quickRelayDialogOpen, setQuickRelayDialogOpen] = useState(false);
+  const [quickRelayNodes, setQuickRelayNodes] = useState([]);
 
   // 批量修改来源
   const [batchSourceDialogOpen, setBatchSourceDialogOpen] = useState(false);
@@ -1322,6 +1327,16 @@ export default function NodeList() {
         onSource={handleBatchSource}
         onCountry={handleBatchCountry}
         onDialerProxy={handleBatchDialerProxy}
+        onQuickRelay={() => {
+          if (selectedNodes.length === 0) {
+            showMessage(t('nodes.page.messages.selectNodesFirst'), 'warning');
+            return;
+          }
+          const loadedMap = new Map(filteredNodes.map((n) => [n.ID, n]));
+          const hydrated = selectedNodes.map((item) => loadedMap.get(item.ID) || item);
+          setQuickRelayNodes(hydrated);
+          setQuickRelayDialogOpen(true);
+        }}
         onExport={handleBatchExport}
         onTag={handleBatchTag}
         onRemoveTag={handleBatchRemoveTag}
@@ -1375,6 +1390,10 @@ export default function NodeList() {
           }}
           onColumnResize={handleColumnResize}
           onOpenRawProtocol={handleOpenRawProtocol}
+          onQuickRelay={(node) => {
+            setQuickRelayNodes([node]);
+            setQuickRelayDialogOpen(true);
+          }}
         />
       )}
 
@@ -1469,6 +1488,14 @@ export default function NodeList() {
         onSubmit={handleSubmitBatchDialerProxy}
       />
 
+      {/* 节点列表一键创建前置中转 */}
+      <QuickRelayDialog
+        open={quickRelayDialogOpen}
+        nodes={quickRelayNodes}
+        onClose={() => setQuickRelayDialogOpen(false)}
+        showMessage={showMessage}
+      />
+
       {/* 批量设置标签对话框 */}
       <BatchTagDialog
         open={batchTagDialogOpen}
@@ -1537,6 +1564,10 @@ export default function NodeList() {
         }}
         showMessage={showMessage}
         onOpenRawProtocol={handleOpenRawProtocol}
+        onQuickRelay={(node) => {
+          setQuickRelayNodes([node]);
+          setQuickRelayDialogOpen(true);
+        }}
       />
 
       {/* 原始协议对话框 */}

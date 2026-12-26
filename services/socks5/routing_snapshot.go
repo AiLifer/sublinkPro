@@ -140,7 +140,7 @@ func routingSnapshot(query RoutingSnapshotQuery, servers []*Server) (RoutingSnap
 			server.router.rememberStateKeys(nodes, keys)
 		}
 		runtimes = append(runtimes, server.router.runtime.snapshot(keys.values))
-		health = append(health, server.routingHealthStates(keys.values))
+		health = append(health, server.routingHealthStates(keys.values, query.AllProfiles, profile.RespectNodeDialer))
 		probeRunning = probeRunning || server.probeSchedule().Running
 	}
 	now := servers[0].router.health.now()
@@ -205,18 +205,29 @@ func routingSnapshot(query RoutingSnapshotQuery, servers []*Server) (RoutingSnap
 	}, nil
 }
 
-func (s *Server) routingHealthStates(keys []nodeStateKey) map[nodeStateKey]nodeHealthState {
-	health := s.router.health
-	health.mu.Lock()
-	defer health.mu.Unlock()
-	if len(health.states) == 0 {
-		return nil
+func (s *Server) routingHealthStates(keys []nodeStateKey, allProfiles, respectNodeDialer bool) map[nodeStateKey]nodeHealthState {
+	sources := []*nodeHealth{s.router.healthFor(respectNodeDialer)}
+	if allProfiles && s.router.dialerHealth != nil {
+		sources = []*nodeHealth{s.router.health, s.router.dialerHealth}
 	}
-	states := make(map[nodeStateKey]nodeHealthState, min(len(keys), len(health.states)))
-	for _, key := range keys {
-		if state := health.states[key]; state != nil {
-			states[key] = *state
+	states := make(map[nodeStateKey]nodeHealthState)
+	for _, health := range sources {
+		if health == nil {
+			continue
 		}
+		now := health.now()
+		health.mu.Lock()
+		for _, key := range keys {
+			if state := health.states[key]; state != nil {
+				if existing, ok := states[key]; !ok || preferMonitoringHealth(*state, existing, now) {
+					states[key] = *state
+				}
+			}
+		}
+		health.mu.Unlock()
+	}
+	if len(states) == 0 {
+		return nil
 	}
 	return states
 }

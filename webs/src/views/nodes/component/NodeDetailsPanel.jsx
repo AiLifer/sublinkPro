@@ -23,6 +23,7 @@ import CloseIcon from '@mui/icons-material/Close';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import DeleteIcon from '@mui/icons-material/Delete';
 import EditIcon from '@mui/icons-material/Edit';
+import HubOutlinedIcon from '@mui/icons-material/HubOutlined';
 import TuneIcon from '@mui/icons-material/Tune';
 import AccessTimeIcon from '@mui/icons-material/AccessTime';
 import PublicIcon from '@mui/icons-material/Public';
@@ -172,7 +173,8 @@ export default function NodeDetailsPanel({
   onIPClick,
   onNodeUpdate,
   showMessage,
-  onOpenRawProtocol
+  onOpenRawProtocol,
+  onQuickRelay
 }) {
   const { t } = useTranslation();
   const theme = useTheme();
@@ -603,7 +605,7 @@ export default function NodeDetailsPanel({
     </>
   );
 
-  // Common Action Bar
+  // Common Action Bar (two clean rows so primary actions stay full-width and legible on 375px phones)
   const ActionBar = (
     <Box
       sx={{
@@ -613,41 +615,65 @@ export default function NodeDetailsPanel({
         borderTop: '1px solid',
         borderColor: tokens.panelBorder,
         display: 'flex',
-        alignItems: 'center',
-        gap: 1.5,
+        flexDirection: 'column',
+        gap: 1.25,
         zIndex: 10
       }}
     >
-      <Button
-        variant="contained"
-        color="primary"
-        startIcon={<PlayArrowIcon />}
-        onClick={() => {
-          onSpeedTest(node);
-          onClose();
-        }}
-        fullWidth
-        sx={{
-          ...getNodeActionButtonSx(theme, tokens, tokens.palette.primary.main, { variant: 'solid' }),
-          borderRadius: 3,
-          height: 48,
-          fontWeight: 700,
-          fontSize: 15,
-          textTransform: 'none'
-        }}
-      >
-        {t('nodes.details.actions.runNow')}
-      </Button>
+      <Stack direction="row" spacing={1}>
+        <Button
+          variant="contained"
+          color="primary"
+          startIcon={<PlayArrowIcon />}
+          onClick={() => {
+            onSpeedTest(node);
+            onClose();
+          }}
+          fullWidth
+          sx={{
+            ...getNodeActionButtonSx(theme, tokens, tokens.palette.primary.main, { variant: 'solid' }),
+            borderRadius: 3,
+            height: 44,
+            fontWeight: 700,
+            fontSize: 14,
+            textTransform: 'none'
+          }}
+        >
+          {t('nodes.details.actions.runNow')}
+        </Button>
+
+        <Button
+          variant="outlined"
+          color="primary"
+          startIcon={<HubOutlinedIcon />}
+          onClick={() => {
+            onQuickRelay?.(node);
+            onClose();
+          }}
+          fullWidth
+          sx={{
+            ...getNodeActionButtonSx(theme, tokens, tokens.palette.primary.main),
+            borderRadius: 3,
+            height: 44,
+            fontWeight: 600,
+            fontSize: 14,
+            textTransform: 'none'
+          }}
+        >
+          {t('nodes.details.actions.quickRelay')}
+        </Button>
+      </Stack>
 
       <Stack direction="row" spacing={1}>
         <Tooltip title={t('nodes.details.actions.copyLink')}>
           <IconButton
+            aria-label={t('nodes.details.actions.copyLink')}
             onClick={() => onCopy(node.Link)}
             color="primary"
             sx={{
+              flex: 1,
               borderRadius: 3,
-              width: 48,
-              height: 48,
+              height: 44,
               ...getNodeIconButtonSx(theme, tokens, tokens.palette.primary.main)
             }}
           >
@@ -657,14 +683,15 @@ export default function NodeDetailsPanel({
 
         <Tooltip title={t('nodes.details.actions.editProtocol')}>
           <IconButton
+            aria-label={t('nodes.details.actions.editProtocol')}
             onClick={() => {
               onOpenRawProtocol?.(node);
             }}
             color="warning"
             sx={{
+              flex: 1,
               borderRadius: 3,
-              width: 48,
-              height: 48,
+              height: 44,
               ...getNodeIconButtonSx(theme, tokens, tokens.palette.warning.main)
             }}
           >
@@ -674,15 +701,16 @@ export default function NodeDetailsPanel({
 
         <Tooltip title={t('nodes.details.actions.edit')}>
           <IconButton
+            aria-label={t('nodes.details.actions.edit')}
             onClick={() => {
               onEdit(node);
               onClose();
             }}
             color="info"
             sx={{
+              flex: 1,
               borderRadius: 3,
-              width: 48,
-              height: 48,
+              height: 44,
               ...getNodeIconButtonSx(theme, tokens, tokens.palette.info.main)
             }}
           >
@@ -692,15 +720,16 @@ export default function NodeDetailsPanel({
 
         <Tooltip title={t('nodes.details.actions.delete')}>
           <IconButton
+            aria-label={t('nodes.details.actions.delete')}
             onClick={() => {
               onDelete(node);
               onClose();
             }}
             color="error"
             sx={{
+              flex: 1,
               borderRadius: 3,
-              width: 48,
-              height: 48,
+              height: 44,
               ...getNodeIconButtonSx(theme, tokens, tokens.palette.error.main)
             }}
           >
@@ -774,5 +803,6 @@ NodeDetailsPanel.propTypes = {
   onIPClick: PropTypes.func,
   onNodeUpdate: PropTypes.func, // 节点更新后的回调
   showMessage: PropTypes.func, // 消息提示函数
-  onOpenRawProtocol: PropTypes.func // 打开原始协议对话框
+  onOpenRawProtocol: PropTypes.func, // 打开原始协议对话框
+  onQuickRelay: PropTypes.func // 一键创建前置中转
 };

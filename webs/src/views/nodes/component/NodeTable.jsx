@@ -25,6 +25,7 @@ import { useTranslation } from 'react-i18next';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import DeleteIcon from '@mui/icons-material/Delete';
 import EditIcon from '@mui/icons-material/Edit';
+import HubOutlinedIcon from '@mui/icons-material/HubOutlined';
 import LockOpenIcon from '@mui/icons-material/LockOpen';
 import SpeedIcon from '@mui/icons-material/Speed';
 import TuneIcon from '@mui/icons-material/Tune';
@@ -66,7 +67,8 @@ export default function NodeTable({
   onDelete,
   onViewDetails,
   onColumnResize,
-  onOpenRawProtocol
+  onOpenRawProtocol,
+  onQuickRelay
 }) {
   const theme = useTheme();
   const { t } = useTranslation();
@@ -456,7 +458,7 @@ export default function NodeTable({
                 {t('nodes.table.ipFeatures')}
                 <ResizeHandle columnKey="ipFeatures" />
               </TableCell>
-              <TableCell align="right" className="actions-cell" sx={{ width: 140, minWidth: 140, pr: 0.5 }}>
+              <TableCell align="right" className="actions-cell" sx={{ width: columnWidths.actions, minWidth: 168, pr: 0.5 }}>
                 {t('nodes.table.actions')}
               </TableCell>
             </TableRow>
@@ -776,18 +778,32 @@ export default function NodeTable({
                   </TableCell>
                   <TableCell align="right" className="actions-cell">
                     <Tooltip title={t('nodes.table.speedTest')}>
-                      <IconButton size="small" onClick={() => onSpeedTest(node)}>
+                      <IconButton size="small" aria-label={t('nodes.table.speedTest')} onClick={() => onSpeedTest(node)}>
                         <SpeedIcon fontSize="small" />
                       </IconButton>
                     </Tooltip>
                     <Tooltip title={t('nodes.table.copyLink')}>
-                      <IconButton size="small" onClick={() => onCopy(node.Link)}>
+                      <IconButton size="small" aria-label={t('nodes.table.copyLink')} onClick={() => onCopy(node.Link)}>
                         <ContentCopyIcon fontSize="small" />
+                      </IconButton>
+                    </Tooltip>
+                    <Tooltip title={t('nodes.table.quickRelay')}>
+                      <IconButton
+                        size="small"
+                        color="primary"
+                        aria-label={t('nodes.table.quickRelay')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onQuickRelay?.(node);
+                        }}
+                      >
+                        <HubOutlinedIcon fontSize="small" />
                       </IconButton>
                     </Tooltip>
                     <Tooltip title={t('nodes.table.editProtocol')}>
                       <IconButton
                         size="small"
+                        aria-label={t('nodes.table.editProtocol')}
                         onClick={(e) => {
                           e.stopPropagation();
                           onOpenRawProtocol?.(node);
@@ -797,12 +813,12 @@ export default function NodeTable({
                       </IconButton>
                     </Tooltip>
                     <Tooltip title={t('nodes.table.edit')}>
-                      <IconButton size="small" onClick={() => onEdit(node)}>
+                      <IconButton size="small" aria-label={t('nodes.table.edit')} onClick={() => onEdit(node)}>
                         <EditIcon fontSize="small" />
                       </IconButton>
                     </Tooltip>
                     <Tooltip title={t('nodes.table.delete')}>
-                      <IconButton size="small" color="error" onClick={() => onDelete(node)}>
+                      <IconButton size="small" color="error" aria-label={t('nodes.table.delete')} onClick={() => onDelete(node)}>
                         <DeleteIcon fontSize="small" />
                       </IconButton>
                     </Tooltip>
@@ -832,5 +848,7 @@ NodeTable.propTypes = {
   onEdit: PropTypes.func.isRequired,
   onDelete: PropTypes.func.isRequired,
   onViewDetails: PropTypes.func.isRequired,
-  onColumnResize: PropTypes.func.isRequired
+  onColumnResize: PropTypes.func.isRequired,
+  onOpenRawProtocol: PropTypes.func,
+  onQuickRelay: PropTypes.func
 };

@@ -3,7 +3,9 @@ package socks5
 import (
 	"errors"
 	"math/rand"
+	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -272,6 +274,7 @@ func healthCandidateRank(candidate rankedNode) int {
 
 type nodeRouter struct {
 	health       *nodeHealth
+	dialerHealth *nodeHealth
 	sticky       *stickySessionTable
 	runtime      *nodeRuntimeTable
 	randomIndex  func(int) int
@@ -280,13 +283,32 @@ type nodeRouter struct {
 }
 
 func newNodeRouter() *nodeRouter {
-	return &nodeRouter{health: newNodeHealth(), sticky: newStickySessionTable(), runtime: newNodeRuntimeTable(), randomIndex: rand.Intn, roundRobin: make(map[string]uint64)}
+	return &nodeRouter{
+		health:       newNodeHealth(),
+		dialerHealth: newNodeHealth(),
+		sticky:       newStickySessionTable(),
+		runtime:      newNodeRuntimeTable(),
+		randomIndex:  rand.Intn,
+		roundRobin:   make(map[string]uint64),
+	}
+}
+
+func (r *nodeRouter) healthFor(respectNodeDialer bool) *nodeHealth {
+	if respectNodeDialer && r.dialerHealth != nil {
+		return r.dialerHealth
+	}
+	return r.health
 }
 
 func (r *nodeRouter) collectStateKeys(nodes []models.Node, keys candidateStateKeys) {
 	r.health.mu.Lock()
 	r.health.versions.collect(nodes, keys)
 	r.health.mu.Unlock()
+	if r.dialerHealth != nil {
+		r.dialerHealth.mu.Lock()
+		r.dialerHealth.versions.collect(nodes, keys)
+		r.dialerHealth.mu.Unlock()
+	}
 	r.runtime.mu.Lock()
 	r.runtime.versions.collect(nodes, keys)
 	r.runtime.mu.Unlock()
@@ -296,6 +318,11 @@ func (r *nodeRouter) rememberStateKeys(nodes []models.Node, keys candidateStateK
 	r.health.mu.Lock()
 	r.health.versions.rememberCandidates(nodes, keys)
 	r.health.mu.Unlock()
+	if r.dialerHealth != nil {
+		r.dialerHealth.mu.Lock()
+		r.dialerHealth.versions.rememberCandidates(nodes, keys)
+		r.dialerHealth.mu.Unlock()
+	}
 	r.runtime.mu.Lock()
 	r.runtime.versions.rememberCandidates(nodes, keys)
 	r.runtime.mu.Unlock()
@@ -316,14 +343,16 @@ func (r *nodeRouter) candidatesForScope(cfg Config, stickyKey, scope string) ([]
 	if err != nil {
 		return nil, err
 	}
+	nodes = filterSelfLoopNodesWithDialer(nodes, cfg.SelfLoopEndpoints, cfg.RespectNodeDialer)
 	if len(nodes) == 0 {
 		return nil, errors.New("no proxy nodes are available")
 	}
 
+	health := r.healthFor(cfg.RespectNodeDialer)
 	if cfg.Selection == "best" {
-		nodes = r.health.rank(nodes, true)
+		nodes = health.rank(nodes, true)
 	} else {
-		nodes = r.health.filter(nodes)
+		nodes = health.filter(nodes)
 	}
 
 	stickyHit := false
@@ -333,7 +362,7 @@ func (r *nodeRouter) candidatesForScope(cfg Config, stickyKey, scope string) ([]
 
 	switch cfg.Selection {
 	case "smart":
-		nodes = r.smartOrder(nodes, stickyHit, cfg.MaxAttempts)
+		nodes = r.smartOrderWithHealth(nodes, stickyHit, cfg.MaxAttempts, health)
 	case "random":
 		start := 0
 		if stickyHit {
@@ -372,6 +401,10 @@ func (r *nodeRouter) nextRoundRobin(scope string, count int) int {
 }
 
 func (r *nodeRouter) smartOrder(nodes []models.Node, stickyHit bool, maxAttempts int) []models.Node {
+	return r.smartOrderWithHealth(nodes, stickyHit, maxAttempts, r.health)
+}
+
+func (r *nodeRouter) smartOrderWithHealth(nodes []models.Node, stickyHit bool, maxAttempts int, health *nodeHealth) []models.Node {
 	if len(nodes) < 2 {
 		return nodes
 	}
@@ -382,7 +415,7 @@ func (r *nodeRouter) smartOrder(nodes []models.Node, stickyHit bool, maxAttempts
 		if right >= left {
 			right++
 		}
-		if r.smartScore(nodes[right]) < r.smartScore(nodes[left]) {
+		if r.smartScoreWithHealth(nodes[right], health) < r.smartScoreWithHealth(nodes[left], health) {
 			left = right
 		}
 		nodes[0], nodes[left] = nodes[left], nodes[0]
@@ -394,9 +427,9 @@ func (r *nodeRouter) smartOrder(nodes []models.Node, stickyHit bool, maxAttempts
 	}
 	for position := fallbackStart; position < limit; position++ {
 		best := position
-		bestScore := r.smartScore(nodes[best])
+		bestScore := r.smartScoreWithHealth(nodes[best], health)
 		for candidate := position + 1; candidate < len(nodes); candidate++ {
-			candidateScore := r.smartScore(nodes[candidate])
+			candidateScore := r.smartScoreWithHealth(nodes[candidate], health)
 			if candidateScore < bestScore || candidateScore == bestScore && nodes[candidate].ID < nodes[best].ID {
 				best = candidate
 				bestScore = candidateScore
@@ -408,7 +441,14 @@ func (r *nodeRouter) smartOrder(nodes []models.Node, stickyHit bool, maxAttempts
 }
 
 func (r *nodeRouter) smartScore(node models.Node) float64 {
-	latency, failures := r.health.routingMetrics(node)
+	return r.smartScoreWithHealth(node, r.health)
+}
+
+func (r *nodeRouter) smartScoreWithHealth(node models.Node, health *nodeHealth) float64 {
+	if health == nil {
+		health = r.health
+	}
+	latency, failures := health.routingMetrics(node)
 	if latency <= 0 {
 		latency = node.DelayTime
 	}
@@ -487,6 +527,7 @@ func (p candidatePool) visit(visit func(models.Node)) {
 type candidateFilter struct {
 	groups, sources, protocols, countries []string
 	tags                                  map[string]struct{}
+	nodeIDs                               map[int]struct{}
 }
 
 func newCandidateFilter(cfg Config) candidateFilter {
@@ -496,17 +537,28 @@ func newCandidateFilter(cfg Config) candidateFilter {
 			tags[tag] = struct{}{}
 		}
 	}
+	nodeIDs := make(map[int]struct{}, len(cfg.CandidateNodeIDs))
+	for _, id := range cfg.CandidateNodeIDs {
+		if id > 0 {
+			nodeIDs[id] = struct{}{}
+		}
+	}
 	return candidateFilter{
 		groups: cfg.CandidateGroups, sources: cfg.CandidateSources,
-		protocols: cfg.CandidateProtocols, countries: cfg.CandidateCountries, tags: tags,
+		protocols: cfg.CandidateProtocols, countries: cfg.CandidateCountries, tags: tags, nodeIDs: nodeIDs,
 	}
 }
 
 func (f candidateFilter) unrestricted() bool {
-	return len(f.groups)+len(f.sources)+len(f.protocols)+len(f.countries)+len(f.tags) == 0
+	return len(f.groups)+len(f.sources)+len(f.protocols)+len(f.countries)+len(f.tags)+len(f.nodeIDs) == 0
 }
 
 func (f candidateFilter) matches(node models.Node) bool {
+	if len(f.nodeIDs) > 0 {
+		if _, ok := f.nodeIDs[node.ID]; !ok {
+			return false
+		}
+	}
 	if strings.TrimSpace(node.Link) == "" ||
 		!matchesCandidateGroup(node.Group, f.groups) ||
 		!matchesCandidateSource(node.Source, f.sources) ||
@@ -578,4 +630,123 @@ func bestCandidateIndex(nodes []models.Node) int {
 		}
 	}
 	return best
+}
+
+func normalizeEndpointHost(host string) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = strings.TrimSpace(host[1 : len(host)-1])
+	}
+	if idx := strings.IndexByte(host, '%'); idx > 0 {
+		if net.ParseIP(host[:idx]) != nil {
+			host = host[:idx]
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return strings.ToLower(ip.String())
+	}
+	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
+
+func normalizeEndpointHostPort(host, port string) string {
+	host = normalizeEndpointHost(host)
+	port = strings.TrimSpace(port)
+	if host == "" || port == "" {
+		return ""
+	}
+	if p, err := strconv.Atoi(port); err != nil || p <= 0 || p > 65535 {
+		return ""
+	}
+	return strings.ToLower(net.JoinHostPort(host, port))
+}
+
+func normalizeEndpointAddr(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if host, port, err := net.SplitHostPort(raw); err == nil {
+		return normalizeEndpointHostPort(host, port)
+	}
+	// Handle unbracketed IPv6:port stored by node importers (e.g. "2001:db8::1:443").
+	if idx := strings.LastIndex(raw, ":"); idx > 0 && idx < len(raw)-1 {
+		hostPart := raw[:idx]
+		portPart := raw[idx+1:]
+		if net.ParseIP(hostPart) != nil {
+			return normalizeEndpointHostPort(hostPart, portPart)
+		}
+	}
+	return ""
+}
+
+func nodeEndpointAddr(node models.Node) string {
+	if ep := normalizeEndpointHostPort(node.LinkHost, node.LinkPort); ep != "" {
+		return ep
+	}
+	return normalizeEndpointAddr(node.LinkAddress)
+}
+
+func filterSelfLoopNodes(nodes []models.Node, selfEndpoints []string) []models.Node {
+	return filterSelfLoopNodesWithDialer(nodes, selfEndpoints, false)
+}
+
+func filterSelfLoopNodesWithDialer(nodes []models.Node, selfEndpoints []string, respectNodeDialer bool) []models.Node {
+	if len(selfEndpoints) == 0 || len(nodes) == 0 {
+		return nodes
+	}
+	blocked := make(map[string]struct{}, len(selfEndpoints))
+	for _, ep := range selfEndpoints {
+		if normalized := normalizeEndpointAddr(ep); normalized != "" {
+			blocked[normalized] = struct{}{}
+		}
+	}
+	if len(blocked) == 0 {
+		return nodes
+	}
+	result := make([]models.Node, 0, len(nodes))
+	for _, node := range nodes {
+		if isSelfLoopNode(node, blocked, respectNodeDialer) {
+			continue
+		}
+		result = append(result, node)
+	}
+	return result
+}
+
+func isSelfLoopNode(node models.Node, blocked map[string]struct{}, respectNodeDialer bool) bool {
+	if ep := nodeEndpointAddr(node); ep != "" {
+		if _, isSelf := blocked[ep]; isSelf {
+			return true
+		}
+	}
+	if !respectNodeDialer {
+		return false
+	}
+	visited := make(map[int]struct{}, 4)
+	if node.ID > 0 {
+		visited[node.ID] = struct{}{}
+	}
+	curr := node
+	for depth := 0; depth < 8; depth++ {
+		front, ok := resolveNodeDialerNode(curr)
+		if !ok {
+			break
+		}
+		if ep := nodeEndpointAddr(front); ep != "" {
+			if _, isSelf := blocked[ep]; isSelf {
+				return true
+			}
+		}
+		if front.ID > 0 {
+			if _, seen := visited[front.ID]; seen {
+				break
+			}
+			visited[front.ID] = struct{}{}
+		}
+		curr = front
+	}
+	return false
 }

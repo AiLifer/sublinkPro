@@ -50,7 +50,8 @@ const emptyProfile = {
   candidateTags: [],
   stickySessionEnabled: true,
   stickySessionMode: 'profile_account',
-  stickySessionTtlSeconds: 1800
+  stickySessionTtlSeconds: 1800,
+  respectNodeDialer: false
 };
 
 function profileForm(profile) {
@@ -126,7 +127,8 @@ export default function RoutingProfiles({ showMessage, onChanged }) {
       candidateTags: form.candidateTags || [],
       stickySessionEnabled: Boolean(form.stickySessionEnabled),
       stickySessionMode: form.stickySessionMode,
-      stickySessionTtlSeconds: Number(form.stickySessionTtlSeconds) || 1800
+      stickySessionTtlSeconds: Number(form.stickySessionTtlSeconds) || 1800,
+      respectNodeDialer: Boolean(form.respectNodeDialer)
     };
     try {
       if (editingID) {
@@ -359,6 +361,18 @@ export default function RoutingProfiles({ showMessage, onChanged }) {
                 slotProps={{ htmlInput: { min: 0, max: 3600 } }}
               />
             </Stack>
+            <Box>
+              <FormControlLabel
+                control={
+                  <Switch
+                    checked={Boolean(form.respectNodeDialer)}
+                    onChange={(event) => setForm((previous) => ({ ...previous, respectNodeDialer: event.target.checked }))}
+                  />
+                }
+                label={t('settings.socks5.form.respectNodeDialer')}
+              />
+              <FormHelperText>{t('settings.socks5.form.respectNodeDialerHelper')}</FormHelperText>
+            </Box>
             <Box>
               <FormControlLabel
                 control={

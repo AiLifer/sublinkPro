@@ -417,8 +417,9 @@ export default function GatewayMonitor({ showMessage, status, statusError, refre
                           <Typography variant="caption">
                             {t(
                               `settings.socks5.monitor.protocols.${connection.protocol === 'http' && connection.method === 'CONNECT' ? 'httpConnect' : connection.protocol || 'socks5'}`
-                            )}{' '}
-                            · {connection.clientAddress} ·{' '}
+                            )}
+                            {connection.method && connection.method !== 'CONNECT' ? `/${connection.method}` : ''} ·{' '}
+                            {connection.clientAddress} ·{' '}
                             {t(`settings.socks5.monitor.phases.${connection.phase}`, { defaultValue: connection.phase })} · ↑{' '}
                             {formatBytes(connection.uploadBytes ?? 0)} · ↓ {formatBytes(connection.downloadBytes ?? 0)} ·{' '}
                             {t('settings.socks5.monitor.duration', { value: formatElapsed(connection.startedAt) })} ·{' '}

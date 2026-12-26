@@ -548,6 +548,9 @@ func Run() {
 	if err := models.InitSubscriptionShareCache(); err != nil {
 		utils.Error("加载订阅分享到缓存失败: %v", err)
 	}
+	if err := models.InitGatewaySubscriptionCache(); err != nil {
+		utils.Error("加载网关订阅到缓存失败: %v", err)
+	}
 	if err := models.InitChainRuleCache(); err != nil {
 		utils.Error("加载链式代理规则到缓存失败: %v", err)
 	}

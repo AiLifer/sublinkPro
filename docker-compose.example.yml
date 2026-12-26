@@ -15,6 +15,11 @@ services:
     # 端口映射
     ports:
       - "8000:8000"
+      # 如需启用前置代理网关（公网加密入站），请按实际监听端口取消注释对应 TCP/UDP 映射：
+      # - "1443:1443/tcp"   # VLESS Reality
+      # - "8388:8388/tcp"   # Shadowsocks TCP
+      # - "8388:8388/udp"   # Shadowsocks UDP
+      # - "8443:8443/udp"   # Hysteria2 (QUIC/UDP)
     
     # 数据持久化
     volumes:

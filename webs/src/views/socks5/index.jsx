@@ -17,6 +17,7 @@ import Typography from '@mui/material/Typography';
 import AltRouteOutlined from '@mui/icons-material/AltRouteOutlined';
 import LanOutlined from '@mui/icons-material/LanOutlined';
 import MonitorHeartOutlined from '@mui/icons-material/MonitorHeartOutlined';
+import QrCode2Outlined from '@mui/icons-material/QrCode2Outlined';
 import ShieldOutlined from '@mui/icons-material/ShieldOutlined';
 import SpaceDashboardOutlined from '@mui/icons-material/SpaceDashboardOutlined';
 
@@ -27,6 +28,7 @@ import MainCard from 'ui-component/cards/MainCard';
 import GatewayMonitor from './components/GatewayMonitor';
 import GatewayOverview from './components/GatewayOverview';
 import GatewaySettingsFields from './components/GatewaySettingsFields';
+import GatewaySubscriptions from './components/GatewaySubscriptions';
 import RoutingProfiles from './components/RoutingProfiles';
 import Socks5Accounts from './components/Socks5Accounts';
 import Socks5Listeners from './components/Socks5Listeners';
@@ -37,6 +39,7 @@ const tabIcons = {
   listeners: LanOutlined,
   routing: AltRouteOutlined,
   auth: ShieldOutlined,
+  subscriptions: QrCode2Outlined,
   monitor: MonitorHeartOutlined
 };
 const tabs = Object.keys(tabIcons);
@@ -230,7 +233,12 @@ function GatewayWorkspace() {
     listeners: (
       <Stack spacing={2}>
         {fields('listeners')}
-        <Socks5Listeners showMessage={showMessage} onChanged={onChanged} statusListeners={status?.listeners} />
+        <Socks5Listeners
+          showMessage={showMessage}
+          onChanged={onChanged}
+          statusListeners={status?.listeners}
+          globalPublicHost={settings?.publicHost}
+        />
       </Stack>
     ),
     routing: (
@@ -245,6 +253,7 @@ function GatewayWorkspace() {
         <Socks5Accounts showMessage={showMessage} onChanged={onChanged} />
       </Stack>
     ),
+    subscriptions: <GatewaySubscriptions showMessage={showMessage} globalPublicHost={settings?.publicHost} />,
     monitor: (
       <GatewayMonitor
         status={status}
