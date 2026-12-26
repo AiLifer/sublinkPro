@@ -1001,7 +1001,7 @@ func renderPreparedSurge(c *gin.Context, prepared preparedClientResponse) {
 	}
 
 	// log.Println("surge路径:", configs)
-	DecodeClash, err := protocol.EncodeSurge(urls, configs)
+	DecodeClash, err := protocol.EncodeSurgeWithContext(c.Request.Context(), urls, configs)
 	if err != nil {
 		_, _ = c.Writer.WriteString(err.Error())
 		return

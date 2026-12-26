@@ -322,6 +322,7 @@ type socks5RoutingProfileRequest struct {
 	CandidateProtocols      []string `json:"candidateProtocols"`
 	CandidateCountries      []string `json:"candidateCountries"`
 	CandidateTags           []string `json:"candidateTags"`
+	CandidateNodeIDs        *[]int   `json:"candidateNodeIds"`
 	StickySessionEnabled    bool     `json:"stickySessionEnabled"`
 	StickySessionMode       string   `json:"stickySessionMode"`
 	StickySessionTTLSeconds int      `json:"stickySessionTtlSeconds"`
@@ -336,13 +337,21 @@ func (req socks5RoutingProfileRequest) profile(id string, defaultEnabled bool) s
 	if id == "" {
 		id = req.ID
 	}
+	var candidateNodeIDs []int
+	if req.CandidateNodeIDs != nil {
+		if *req.CandidateNodeIDs == nil {
+			candidateNodeIDs = []int{}
+		} else {
+			candidateNodeIDs = append([]int{}, (*req.CandidateNodeIDs)...)
+		}
+	}
 	return socks5service.RoutingProfile{
 		ID: id, Name: req.Name, Enabled: enabled, Selection: req.Selection, NodeID: req.NodeID,
 		MaxAttempts: req.MaxAttempts, DialTimeoutSeconds: req.DialTimeoutSeconds,
 		FailureCooldownSeconds: req.FailureCooldownSeconds, SpecificFallback: req.SpecificFallback,
 		CandidateGroups: req.CandidateGroups, CandidateSources: req.CandidateSources,
 		CandidateProtocols: req.CandidateProtocols, CandidateCountries: req.CandidateCountries,
-		CandidateTags:        req.CandidateTags,
+		CandidateTags: req.CandidateTags, CandidateNodeIDs: candidateNodeIDs,
 		StickySessionEnabled: req.StickySessionEnabled, StickySessionMode: req.StickySessionMode,
 		StickySessionTTLSeconds: req.StickySessionTTLSeconds, RespectNodeDialer: req.RespectNodeDialer,
 	}
@@ -565,12 +574,29 @@ func UpdateSocks5Listener(c *gin.Context) {
 			break
 		}
 	}
-	listener, err := socks5service.UpdateListener(cfg, id, req.listener(id, enabled))
+	oldID := strings.ToLower(id)
+	targetID := strings.ToLower(strings.TrimSpace(req.ID))
+	if targetID == "" {
+		targetID = oldID
+	}
+	listener, err := socks5service.UpdateListener(cfg, oldID, req.listener(targetID, enabled))
 	if err != nil {
 		utils.FailWithI18n(c, "更新 SOCKS5 监听器失败: "+err.Error(), "settings.socks5.api.listenerSaveFailed", map[string]any{"message": err.Error()})
 		return
 	}
-	if err := socks5service.DefaultManager().ApplyListenerChange(cfg, previous); err != nil {
+	var previousSubscriptions map[int][]string
+	if listener.ID != oldID {
+		previousSubscriptions, err = models.RenameGatewaySubscriptionListenerID(oldID, listener.ID)
+		if err != nil {
+			_, restoreErr := socks5service.SaveListeners(cfg, previous)
+			if restoreErr != nil {
+				err = errors.Join(err, restoreErr)
+			}
+			utils.FailWithI18n(c, "更新 SOCKS5 监听器失败: "+err.Error(), "settings.socks5.api.listenerSaveFailed", map[string]any{"message": err.Error()})
+			return
+		}
+	}
+	if err := socks5service.DefaultManager().ApplyListenerChangeWithRename(cfg, previous, oldID, listener.ID, previousSubscriptions); err != nil {
 		utils.FailWithI18n(c, "应用 SOCKS5 监听器失败: "+err.Error(), "settings.socks5.api.listenerApplyFailed", map[string]any{"message": err.Error()})
 		return
 	}
@@ -609,28 +635,32 @@ func DeleteSocks5Listener(c *gin.Context) {
 }
 
 type socks5AccountRequest struct {
-	ID            string `json:"id"`
-	Username      string `json:"username"`
-	DisplayName   string `json:"displayName"`
-	Password      string `json:"password"`
-	UUID          string `json:"uuid"`
-	SS2022Key128  string `json:"ss2022Key128"`
-	SS2022Key256  string `json:"ss2022Key256"`
-	ClearPassword bool   `json:"clearPassword"`
-	ProfileID     string `json:"profileId"`
-	Enabled       *bool  `json:"enabled"`
+	ID            string  `json:"id"`
+	Username      string  `json:"username"`
+	DisplayName   *string `json:"displayName"`
+	Password      string  `json:"password"`
+	UUID          string  `json:"uuid"`
+	SS2022Key128  string  `json:"ss2022Key128"`
+	SS2022Key256  string  `json:"ss2022Key256"`
+	ClearPassword bool    `json:"clearPassword"`
+	ProfileID     string  `json:"profileId"`
+	Enabled       *bool   `json:"enabled"`
 }
 
-func (req socks5AccountRequest) account(id string, defaultEnabled bool) socks5service.Account {
+func (req socks5AccountRequest) account(id string, defaultEnabled bool, defaultDisplayName string) socks5service.Account {
 	enabled := defaultEnabled
 	if req.Enabled != nil {
 		enabled = *req.Enabled
+	}
+	displayName := defaultDisplayName
+	if req.DisplayName != nil {
+		displayName = *req.DisplayName
 	}
 	if id == "" {
 		id = req.ID
 	}
 	return socks5service.Account{
-		ID: id, Username: req.Username, DisplayName: req.DisplayName, Password: req.Password,
+		ID: id, Username: req.Username, DisplayName: displayName, Password: req.Password,
 		UUID: req.UUID, SS2022Key128: req.SS2022Key128, SS2022Key256: req.SS2022Key256,
 		ProfileID: req.ProfileID, Enabled: enabled,
 	}
@@ -673,7 +703,7 @@ func CreateSocks5Account(c *gin.Context) {
 		utils.FailWithI18n(c, "读取 SOCKS5 账号失败: "+err.Error(), "settings.socks5.api.accountLoadFailed", map[string]any{"message": err.Error()})
 		return
 	}
-	account, err := socks5service.CreateAccount(cfg, req.account("", true))
+	account, err := socks5service.CreateAccount(cfg, req.account("", true, ""))
 	if err != nil {
 		utils.FailWithI18n(c, "创建 SOCKS5 账号失败: "+err.Error(), "settings.socks5.api.accountSaveFailed", map[string]any{"message": err.Error()})
 		return
@@ -711,13 +741,15 @@ func UpdateSocks5Account(c *gin.Context) {
 		return
 	}
 	enabled := false
+	displayName := ""
 	for _, account := range previousAccounts {
 		if strings.EqualFold(account.ID, id) {
 			enabled = account.Enabled
+			displayName = account.DisplayName
 			break
 		}
 	}
-	account, err := socks5service.UpdateAccount(cfg, id, req.account(id, enabled), req.ClearPassword)
+	account, err := socks5service.UpdateAccount(cfg, id, req.account(id, enabled, displayName), req.ClearPassword)
 	if err != nil {
 		utils.FailWithI18n(c, "更新 SOCKS5 账号失败: "+err.Error(), "settings.socks5.api.accountSaveFailed", map[string]any{"message": err.Error()})
 		return
@@ -739,6 +771,8 @@ func DeleteSocks5Account(c *gin.Context) {
 		utils.FailWithI18n(c, "SOCKS5 账号 ID 无效", "settings.socks5.api.invalidAccount", nil)
 		return
 	}
+	deleteProfileRaw := strings.TrimSpace(c.Query("deleteProfile"))
+	deleteProfile := strings.EqualFold(deleteProfileRaw, "true") || deleteProfileRaw == "1"
 	cfg, err := socks5service.LoadConfig()
 	if err != nil {
 		utils.FailWithI18n(c, "读取 SOCKS5 设置失败: "+err.Error(), "settings.socks5.api.loadFailed", map[string]any{"message": err.Error()})
@@ -749,6 +783,13 @@ func DeleteSocks5Account(c *gin.Context) {
 		utils.FailWithI18n(c, "读取 SOCKS5 账号失败: "+err.Error(), "settings.socks5.api.accountLoadFailed", map[string]any{"message": err.Error()})
 		return
 	}
+	targetProfileID := ""
+	for _, account := range previousAccounts {
+		if strings.EqualFold(account.ID, id) {
+			targetProfileID = strings.ToLower(strings.TrimSpace(account.ProfileID))
+			break
+		}
+	}
 	if err := socks5service.DeleteAccount(cfg, id); err != nil {
 		utils.FailWithI18n(c, "删除 SOCKS5 账号失败: "+err.Error(), "settings.socks5.api.accountDeleteFailed", map[string]any{"message": err.Error()})
 		return
@@ -757,7 +798,27 @@ func DeleteSocks5Account(c *gin.Context) {
 		utils.FailWithI18n(c, "应用 SOCKS5 账号失败: "+err.Error(), "settings.socks5.api.accountApplyFailed", map[string]any{"message": err.Error()})
 		return
 	}
-	utils.OkDetailedI18n(c, "SOCKS5 账号已删除", nil, "settings.socks5.api.accountDeleted", nil)
+	profileDeleted := false
+	if deleteProfile && targetProfileID != "" && targetProfileID != "default" {
+		if delErr := socks5service.DeleteRoutingProfile(cfg, targetProfileID); delErr == nil {
+			profileDeleted = true
+			if reloadErr := socks5service.DefaultManager().ReloadRoutingProfiles(); reloadErr != nil {
+				utils.Warn("删除关联路由策略 %q 后重载路由失败: %v", targetProfileID, reloadErr)
+			}
+		} else {
+			utils.Warn("删除账号 %q 后跳过删除关联路由策略 %q: %v", id, targetProfileID, delErr)
+		}
+	}
+	result := map[string]any{
+		"accountId":      strings.ToLower(id),
+		"profileId":      targetProfileID,
+		"profileDeleted": profileDeleted,
+	}
+	if profileDeleted {
+		utils.OkDetailedI18n(c, "SOCKS5 账号及关联路由策略已删除", result, "settings.socks5.api.accountDeletedWithProfile", nil)
+		return
+	}
+	utils.OkDetailedI18n(c, "SOCKS5 账号已删除", result, "settings.socks5.api.accountDeleted", nil)
 }
 
 func GetSocks5RoutingSnapshot(c *gin.Context) {

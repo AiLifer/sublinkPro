@@ -1,9 +1,12 @@
 package socks5
 
 import (
+	"cmp"
 	"errors"
 	"math/rand"
 	"net"
+	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,11 +36,64 @@ type nodeHealth struct {
 	mu       sync.Mutex
 	states   map[nodeStateKey]*nodeHealthState
 	versions trackedNodeVersions
+	keyFunc  func(models.Node) string
+	sigFunc  func(models.Node) string
 	now      func() time.Time
 }
 
+func defaultHealthConfigKey(node models.Node) string {
+	return stateKey(node).config
+}
+
 func newNodeHealth() *nodeHealth {
-	return &nodeHealth{states: make(map[nodeStateKey]*nodeHealthState), versions: make(trackedNodeVersions), now: time.Now}
+	return &nodeHealth{
+		states:   make(map[nodeStateKey]*nodeHealthState),
+		versions: make(trackedNodeVersions),
+		keyFunc:  defaultHealthConfigKey,
+		sigFunc:  rawLinkHash,
+		now:      time.Now,
+	}
+}
+
+func newNodeHealthWithKeyFunc(keyFunc func(models.Node) string) *nodeHealth {
+	if keyFunc == nil {
+		keyFunc = defaultHealthConfigKey
+	}
+	return &nodeHealth{
+		states:   make(map[nodeStateKey]*nodeHealthState),
+		versions: make(trackedNodeVersions),
+		keyFunc:  keyFunc,
+		sigFunc:  keyFunc,
+		now:      time.Now,
+	}
+}
+
+func newDialerHealth() *nodeHealth {
+	return &nodeHealth{
+		states:   make(map[nodeStateKey]*nodeHealthState),
+		versions: make(trackedNodeVersions),
+		keyFunc:  dialerHealthConfigKey,
+		sigFunc:  dialerStateSignature,
+		now:      time.Now,
+	}
+}
+
+func (h *nodeHealth) nodeKey(node models.Node) string {
+	if h != nil && h.keyFunc != nil {
+		return h.keyFunc(node)
+	}
+	return defaultHealthConfigKey(node)
+}
+
+func (h *nodeHealth) key(node models.Node) nodeStateKey {
+	return nodeStateKey{nodeID: node.ID, config: h.nodeKey(node)}
+}
+
+func (h *nodeHealth) signature(node models.Node) string {
+	if h != nil && h.sigFunc != nil {
+		return h.sigFunc(node)
+	}
+	return rawLinkHash(node)
 }
 
 func (h *nodeHealth) stateLocked(key nodeStateKey, node models.Node) *nodeHealthState {
@@ -47,15 +103,22 @@ func (h *nodeHealth) stateLocked(key nodeStateKey, node models.Node) *nodeHealth
 		h.states[key] = state
 		h.versions.add(key.nodeID)
 	}
-	h.versions.remember(node, key)
 	state.NodeName = node.EffectiveName()
 	return state
 }
 
 func (h *nodeHealth) markChecking(node models.Node) {
-	key := stateKey(node)
+	key, signature := h.key(node), h.signature(node)
 	h.mu.Lock()
 	state := h.stateLocked(key, node)
+	h.versions.remember(node, signature, key)
+	state.Status = "checking"
+	h.mu.Unlock()
+}
+
+func (h *nodeHealth) markCheckingForKey(key string, node models.Node) {
+	h.mu.Lock()
+	state := h.stateLocked(nodeStateKey{nodeID: node.ID, config: key}, node)
 	state.Status = "checking"
 	h.mu.Unlock()
 }
@@ -76,18 +139,28 @@ func (h *nodeHealth) recordFailure(node models.Node, cooldown time.Duration) {
 }
 
 func (h *nodeHealth) recordFailureReason(node models.Node, cooldown time.Duration, reason string) {
-	h.recordFailureState(node, cooldown, reason, false)
+	h.recordFailureStateForKey(h.key(node), h.signature(node), node, cooldown, reason, false, true)
+}
+
+func (h *nodeHealth) recordFailureReasonForKey(key string, node models.Node, cooldown time.Duration, reason string) {
+	h.recordFailureStateForKey(nodeStateKey{nodeID: node.ID, config: key}, "", node, cooldown, reason, false, false)
 }
 
 func (h *nodeHealth) recordProbeFailureReason(node models.Node, cooldown time.Duration, reason string) {
-	h.recordFailureState(node, cooldown, reason, true)
+	h.recordFailureStateForKey(h.key(node), h.signature(node), node, cooldown, reason, true, true)
 }
 
-func (h *nodeHealth) recordFailureState(node models.Node, cooldown time.Duration, reason string, excludeFromRouting bool) {
-	key := stateKey(node)
+func (h *nodeHealth) recordProbeFailureReasonForKey(key string, node models.Node, cooldown time.Duration, reason string) {
+	h.recordFailureStateForKey(nodeStateKey{nodeID: node.ID, config: key}, "", node, cooldown, reason, true, false)
+}
+
+func (h *nodeHealth) recordFailureStateForKey(key nodeStateKey, signature string, node models.Node, cooldown time.Duration, reason string, excludeFromRouting, remember bool) {
 	h.mu.Lock()
 	now := h.now()
 	state := h.stateLocked(key, node)
+	if remember {
+		h.versions.remember(node, signature, key)
+	}
 	state.Status = "unhealthy"
 	state.LastCheckedAt = now
 	state.LastFailureAt = now
@@ -110,10 +183,20 @@ func (h *nodeHealth) recordFailureState(node models.Node, cooldown time.Duration
 }
 
 func (h *nodeHealth) recordSuccess(node models.Node) {
-	key := stateKey(node)
+	h.recordSuccessForKeyState(h.key(node), h.signature(node), node, true)
+}
+
+func (h *nodeHealth) recordSuccessForKey(key string, node models.Node) {
+	h.recordSuccessForKeyState(nodeStateKey{nodeID: node.ID, config: key}, "", node, false)
+}
+
+func (h *nodeHealth) recordSuccessForKeyState(key nodeStateKey, signature string, node models.Node, remember bool) {
 	h.mu.Lock()
 	now := h.now()
 	state := h.stateLocked(key, node)
+	if remember {
+		h.versions.remember(node, signature, key)
+	}
 	state.Status = "healthy"
 	state.LastCheckedAt = now
 	state.LastSuccessAt = now
@@ -125,10 +208,20 @@ func (h *nodeHealth) recordSuccess(node models.Node) {
 }
 
 func (h *nodeHealth) recordProbeSuccess(node models.Node, latency int) {
-	key := stateKey(node)
+	h.recordProbeSuccessForKeyState(h.key(node), h.signature(node), node, latency, true)
+}
+
+func (h *nodeHealth) recordProbeSuccessForKey(key string, node models.Node, latency int) {
+	h.recordProbeSuccessForKeyState(nodeStateKey{nodeID: node.ID, config: key}, "", node, latency, false)
+}
+
+func (h *nodeHealth) recordProbeSuccessForKeyState(key nodeStateKey, signature string, node models.Node, latency int, remember bool) {
 	h.mu.Lock()
 	now := h.now()
 	state := h.stateLocked(key, node)
+	if remember {
+		h.versions.remember(node, signature, key)
+	}
 	state.Status = "healthy"
 	state.LatencyMs = latency
 	state.LastCheckedAt = now
@@ -140,17 +233,52 @@ func (h *nodeHealth) recordProbeSuccess(node models.Node, latency int) {
 	h.mu.Unlock()
 }
 
-func (h *nodeHealth) routingMetrics(node models.Node) (int, int) {
+func (h *nodeHealth) copyFrom(src *nodeHealth) {
+	if h == nil || src == nil || h == src {
+		return
+	}
+	src.mu.Lock()
+	copiedStates := make(map[nodeStateKey]*nodeHealthState, len(src.states))
+	for key, state := range src.states {
+		if state == nil {
+			continue
+		}
+		clone := *state
+		if clone.Status == "checking" {
+			clone.Status = "unknown"
+		}
+		copiedStates[key] = &clone
+	}
+	copiedVersions := make(trackedNodeVersions, len(src.versions))
+	for key := range copiedStates {
+		version := copiedVersions[key.nodeID]
+		version.observations++
+		if srcVersion, ok := src.versions[key.nodeID]; ok && srcVersion.key == key {
+			version.signature = srcVersion.signature
+			version.key = srcVersion.key
+		}
+		copiedVersions[key.nodeID] = version
+	}
+	src.mu.Unlock()
+
 	h.mu.Lock()
-	key, tracked := h.versions.lookup(node)
+	h.states = copiedStates
+	h.versions = copiedVersions
+	h.mu.Unlock()
+}
+
+func (h *nodeHealth) routingMetrics(node models.Node) (int, int) {
+	signature := h.signature(node)
+	h.mu.Lock()
+	key, tracked := h.versions.lookup(node, signature)
 	if key.config == "" {
 		h.mu.Unlock()
 		if !tracked {
 			return 0, 0
 		}
-		key = stateKey(node)
+		key = h.key(node)
 		h.mu.Lock()
-		h.versions.remember(node, key)
+		h.versions.remember(node, signature, key)
 	}
 	defer h.mu.Unlock()
 	state := h.states[key]
@@ -158,6 +286,30 @@ func (h *nodeHealth) routingMetrics(node models.Node) (int, int) {
 		return 0, 0
 	}
 	return state.LatencyMs, state.ConsecutiveFailures
+}
+
+// currentState returns the latest observation for the node without resolving
+// an outbound configuration for nodes that have never been observed.
+func (h *nodeHealth) currentState(node models.Node) (nodeHealthState, bool) {
+	signature := h.signature(node)
+	h.mu.Lock()
+	key, tracked := h.versions.lookup(node, signature)
+	h.mu.Unlock()
+	if key.config == "" {
+		if !tracked {
+			return nodeHealthState{}, false
+		}
+		key = h.key(node)
+	}
+	h.mu.Lock()
+	state := h.states[key]
+	var copied nodeHealthState
+	found := state != nil
+	if found {
+		copied = *state
+	}
+	h.mu.Unlock()
+	return copied, found
 }
 
 type rankedNode struct {
@@ -181,7 +333,7 @@ func (h *nodeHealth) rank(nodes []models.Node, preferLatency bool) []models.Node
 		h.mu.Unlock()
 		return nodes
 	}
-	keys := newCandidateStateKeys(len(nodes))
+	keys := newCandidateStateKeysWithFuncs(len(nodes), h.key, h.signature)
 	h.versions.collect(nodes, keys)
 	h.mu.Unlock()
 	changed := keys.resolve(nodes)
@@ -285,7 +437,7 @@ type nodeRouter struct {
 func newNodeRouter() *nodeRouter {
 	return &nodeRouter{
 		health:       newNodeHealth(),
-		dialerHealth: newNodeHealth(),
+		dialerHealth: newDialerHealth(),
 		sticky:       newStickySessionTable(),
 		runtime:      newNodeRuntimeTable(),
 		randomIndex:  rand.Intn,
@@ -305,9 +457,16 @@ func (r *nodeRouter) collectStateKeys(nodes []models.Node, keys candidateStateKe
 	r.health.versions.collect(nodes, keys)
 	r.health.mu.Unlock()
 	if r.dialerHealth != nil {
+		dialerKeys := newCandidateStateKeysWithFuncs(len(nodes), dialerStateKey, dialerStateSignature)
 		r.dialerHealth.mu.Lock()
-		r.dialerHealth.versions.collect(nodes, keys)
+		r.dialerHealth.versions.collect(nodes, dialerKeys)
 		r.dialerHealth.mu.Unlock()
+		dialerKeys.resolve(nodes)
+		for i := range nodes {
+			if keys.values[i].config == "" && dialerKeys.values[i].config != "" {
+				keys.values[i] = stateKey(nodes[i])
+			}
+		}
 	}
 	r.runtime.mu.Lock()
 	r.runtime.versions.collect(nodes, keys)
@@ -318,11 +477,6 @@ func (r *nodeRouter) rememberStateKeys(nodes []models.Node, keys candidateStateK
 	r.health.mu.Lock()
 	r.health.versions.rememberCandidates(nodes, keys)
 	r.health.mu.Unlock()
-	if r.dialerHealth != nil {
-		r.dialerHealth.mu.Lock()
-		r.dialerHealth.versions.rememberCandidates(nodes, keys)
-		r.dialerHealth.mu.Unlock()
-	}
 	r.runtime.mu.Lock()
 	r.runtime.versions.rememberCandidates(nodes, keys)
 	r.runtime.mu.Unlock()
@@ -339,6 +493,14 @@ func (r *nodeRouter) candidatesFor(cfg Config, stickyKey string) ([]models.Node,
 }
 
 func (r *nodeRouter) candidatesForScope(cfg Config, stickyKey, scope string) ([]models.Node, error) {
+	return r.candidatesForScopeWithLimit(cfg, stickyKey, scope, true)
+}
+
+func (r *nodeRouter) candidatesForScopeUnlimited(cfg Config, stickyKey, scope string) ([]models.Node, error) {
+	return r.candidatesForScopeWithLimit(cfg, stickyKey, scope, false)
+}
+
+func (r *nodeRouter) candidatesForScopeWithLimit(cfg Config, stickyKey, scope string, applyMaxAttempts bool) ([]models.Node, error) {
 	nodes, err := listCandidateNodesFunc(cfg)
 	if err != nil {
 		return nil, err
@@ -362,7 +524,11 @@ func (r *nodeRouter) candidatesForScope(cfg Config, stickyKey, scope string) ([]
 
 	switch cfg.Selection {
 	case "smart":
-		nodes = r.smartOrderWithHealth(nodes, stickyHit, cfg.MaxAttempts, health)
+		limit := cfg.MaxAttempts
+		if !applyMaxAttempts {
+			limit = len(nodes)
+		}
+		nodes = r.smartOrderWithHealth(nodes, stickyHit, limit, health)
 	case "random":
 		start := 0
 		if stickyHit {
@@ -379,7 +545,7 @@ func (r *nodeRouter) candidatesForScope(cfg Config, stickyKey, scope string) ([]
 			nodes = append(append(make([]models.Node, 0, len(nodes)), nodes[start:]...), nodes[:start]...)
 		}
 	}
-	if cfg.MaxAttempts < len(nodes) {
+	if applyMaxAttempts && cfg.MaxAttempts < len(nodes) {
 		nodes = nodes[:cfg.MaxAttempts]
 	}
 	return nodes, nil
@@ -425,17 +591,30 @@ func (r *nodeRouter) smartOrderWithHealth(nodes []models.Node, stickyHit bool, m
 	if limit <= 0 || limit > len(nodes) {
 		limit = len(nodes)
 	}
-	for position := fallbackStart; position < limit; position++ {
-		best := position
-		bestScore := r.smartScoreWithHealth(nodes[best], health)
-		for candidate := position + 1; candidate < len(nodes); candidate++ {
-			candidateScore := r.smartScoreWithHealth(nodes[candidate], health)
-			if candidateScore < bestScore || candidateScore == bestScore && nodes[candidate].ID < nodes[best].ID {
-				best = candidate
-				bestScore = candidateScore
-			}
+	if limit <= fallbackStart {
+		return nodes
+	}
+
+	// Precompute each fallback candidate's score once to avoid O(n^2) lock acquisitions
+	// when ordering large pools (e.g. UDP unlimited candidate fallback).
+	type scoredNode struct {
+		node  models.Node
+		score float64
+	}
+	restCount := len(nodes) - fallbackStart
+	scored := make([]scoredNode, restCount)
+	for i := 0; i < restCount; i++ {
+		n := nodes[fallbackStart+i]
+		scored[i] = scoredNode{node: n, score: r.smartScoreWithHealth(n, health)}
+	}
+	slices.SortFunc(scored, func(a, b scoredNode) int {
+		if c := cmp.Compare(a.score, b.score); c != 0 {
+			return c
 		}
-		nodes[position], nodes[best] = nodes[best], nodes[position]
+		return cmp.Compare(a.node.ID, b.node.ID)
+	})
+	for i := 0; i < restCount; i++ {
+		nodes[fallbackStart+i] = scored[i].node
 	}
 	return nodes
 }
@@ -716,11 +895,87 @@ func filterSelfLoopNodesWithDialer(nodes []models.Node, selfEndpoints []string, 
 	return result
 }
 
-func isSelfLoopNode(node models.Node, blocked map[string]struct{}, respectNodeDialer bool) bool {
+func nodeMatchesBlockedEndpoint(node models.Node, blocked map[string]struct{}) bool {
 	if ep := nodeEndpointAddr(node); ep != "" {
 		if _, isSelf := blocked[ep]; isSelf {
 			return true
 		}
+	}
+	return nodeMatchesBlockedHY2MPort(node, blocked)
+}
+
+func nodeMatchesBlockedHY2MPort(node models.Node, blocked map[string]struct{}) bool {
+	link := strings.TrimSpace(node.Link)
+	lower := strings.ToLower(link)
+	if !strings.HasPrefix(lower, "hy2://") && !strings.HasPrefix(lower, "hysteria2://") {
+		return false
+	}
+	// Parse host and mport directly via net/url to avoid protocol.DecodeHY2URL debug stdout logging.
+	parsed, err := url.Parse(link)
+	if err != nil {
+		return false
+	}
+	mport := strings.TrimSpace(parsed.Query().Get("mport"))
+	if mport == "" {
+		return false
+	}
+	host := normalizeEndpointHost(parsed.Hostname())
+	if host == "" {
+		host = normalizeEndpointHost(node.LinkHost)
+	}
+	if host == "" {
+		return false
+	}
+	for ep := range blocked {
+		bHost, bPortStr, err := net.SplitHostPort(ep)
+		if err != nil {
+			continue
+		}
+		if normalizeEndpointHost(bHost) != host {
+			continue
+		}
+		bPort, err := strconv.Atoi(bPortStr)
+		if err != nil || bPort <= 0 || bPort > 65535 {
+			continue
+		}
+		if portInMPortSpec(bPort, mport) {
+			return true
+		}
+	}
+	return false
+}
+
+// portInMPortSpec reports whether port falls inside a Hysteria2 mport specification
+// (comma/slash separated single ports or inclusive start-end ranges such as "20000-20050,30000").
+func portInMPortSpec(port int, spec string) bool {
+	for _, token := range strings.FieldsFunc(spec, func(r rune) bool { return r == ',' || r == '/' }) {
+		token = strings.TrimSpace(token)
+		if token == "" {
+			continue
+		}
+		if idx := strings.IndexByte(token, '-'); idx > 0 {
+			start, err1 := strconv.Atoi(strings.TrimSpace(token[:idx]))
+			end, err2 := strconv.Atoi(strings.TrimSpace(token[idx+1:]))
+			if err1 == nil && err2 == nil {
+				if start > end {
+					start, end = end, start
+				}
+				if port >= start && port <= end {
+					return true
+				}
+			}
+			continue
+		}
+		if single, err := strconv.Atoi(token); err == nil && single == port {
+			return true
+		}
+	}
+	return false
+}
+
+func isSelfLoopNode(node models.Node, blocked map[string]struct{}, respectNodeDialer bool) bool {
+	if nodeMatchesBlockedEndpoint(node, blocked) {
+		return true
 	}
 	if !respectNodeDialer {
 		return false
@@ -735,10 +990,8 @@ func isSelfLoopNode(node models.Node, blocked map[string]struct{}, respectNodeDi
 		if !ok {
 			break
 		}
-		if ep := nodeEndpointAddr(front); ep != "" {
-			if _, isSelf := blocked[ep]; isSelf {
-				return true
-			}
+		if nodeMatchesBlockedEndpoint(front, blocked) {
+			return true
 		}
 		if front.ID > 0 {
 			if _, seen := visited[front.ID]; seen {

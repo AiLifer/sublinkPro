@@ -39,6 +39,38 @@ func TestSSEncodeDecode(t *testing.T) {
 	t.Logf("✓ SS 编解码测试通过，名称: %s", decoded.Name)
 }
 
+func TestSS2022EncodeDecodeSIP002(t *testing.T) {
+	original := Ss{
+		Name:   "SS2022-MultiUser",
+		Server: "relay.example.com",
+		Port:   8388,
+		Param: Param{
+			Cipher:   "2022-blake3-aes-128-gcm",
+			Password: "ab+cd/efghijklmno+pQ==:12+34/56789012345+6A==",
+		},
+	}
+
+	encoded := EncodeSSURL(original)
+	if !strings.HasPrefix(encoded, "ss://2022-blake3-aes-128-gcm:") {
+		t.Fatalf("SS-2022 URI must use SIP002 plaintext cipher userinfo, got: %s", encoded)
+	}
+	for _, wantEscaped := range []string{"%2B", "%2F", "%3D", "%3A"} {
+		if !strings.Contains(encoded, wantEscaped) {
+			t.Fatalf("expected SIP002 percent-encoding %s in SS-2022 URI, got: %s", wantEscaped, encoded)
+		}
+	}
+
+	decoded, err := DecodeSSURL(encoded)
+	if err != nil {
+		t.Fatalf("DecodeSSURL failed: %v", err)
+	}
+	assertEqualString(t, "Cipher", original.Param.Cipher, decoded.Param.Cipher)
+	assertEqualString(t, "Password", original.Param.Password, decoded.Param.Password)
+	assertEqualString(t, "Server", original.Server, decoded.Server)
+	assertEqualIntInterface(t, "Port", original.Port, decoded.Port)
+	assertEqualString(t, "Name", original.Name, decoded.Name)
+}
+
 // TestSSNameModification 测试 SS 名称修改
 func TestSSNameModification(t *testing.T) {
 	original := Ss{

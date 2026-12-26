@@ -10,6 +10,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sublink/cache"
+	"time"
+)
+
+const (
+	remoteSurgeTemplateTimeout  = 15 * time.Second
+	remoteSurgeTemplateMaxBytes = 10 << 20 // 10 MiB
 )
 
 // appendSurgeSSPlugin 将 SS 插件配置转换为 Surge 格式并追加到代理字符串
@@ -54,6 +60,11 @@ func appendSurgeSSPlugin(proxy string, plugin SsPlugin) string {
 
 // EncodeSurge 将节点链接批量转换为 Surge 节点定义，并交给模板合并逻辑统一落盘。
 func EncodeSurge(urls []string, config OutputConfig) (string, error) {
+	return EncodeSurgeWithContext(context.Background(), urls, config)
+}
+
+// EncodeSurgeWithContext 将节点链接批量转换为 Surge 节点定义，并透传请求上下文到远程模板加载。
+func EncodeSurgeWithContext(ctx context.Context, urls []string, config OutputConfig) (string, error) {
 	var proxys, groups []string
 
 	for _, link := range urls {
@@ -77,7 +88,7 @@ func EncodeSurge(urls []string, config OutputConfig) (string, error) {
 			groups = append(groups, groupName)
 		}
 	}
-	return DecodeSurge(proxys, groups, config.Surge)
+	return DecodeSurgeWithContext(ctx, proxys, groups, config.Surge)
 }
 
 func replaceSurgeHost(server string, config OutputConfig) string {
@@ -92,24 +103,41 @@ func replaceSurgeHost(server string, config OutputConfig) string {
 // DecodeSurge 读取 Surge 模板并合并节点与代理组。
 // 该流程会尽量保留模板中的自动匹配组语义，只在需要时补节点或 DIRECT 后备项。
 func DecodeSurge(proxys, groups []string, file string) (string, error) {
+	return DecodeSurgeWithContext(context.Background(), proxys, groups, file)
+}
+
+// DecodeSurgeWithContext 读取 Surge 模板并合并节点与代理组，对远程模板拉取施加超时与大小上限。
+func DecodeSurgeWithContext(ctx context.Context, proxys, groups []string, file string) (string, error) {
 	var surge []byte
 	var err error
 	if strings.Contains(file, "://") {
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, file, nil)
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, remoteSurgeTemplateTimeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, file, nil)
 		if err != nil {
 			log.Println("http.Get error", err)
 			return "", err
 		}
-		resp, err := http.DefaultClient.Do(req)
+		client := &http.Client{Timeout: remoteSurgeTemplateTimeout}
+		resp, err := client.Do(req)
 		if err != nil {
 			log.Println("http.Get error", err)
 			return "", err
 		}
 		defer func() { _ = resp.Body.Close() }()
-		surge, err = io.ReadAll(resp.Body)
+		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+			return "", fmt.Errorf("fetch surge template failed with status %d", resp.StatusCode)
+		}
+		surge, err = io.ReadAll(io.LimitReader(resp.Body, remoteSurgeTemplateMaxBytes+1))
 		if err != nil {
 			log.Printf("error: %v", err)
 			return "", err
+		}
+		if len(surge) > remoteSurgeTemplateMaxBytes {
+			return "", fmt.Errorf("surge template exceeds maximum size of %d bytes", remoteSurgeTemplateMaxBytes)
 		}
 	} else {
 		// 优先从缓存读取模板内容（本地文件使用缓存）

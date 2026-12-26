@@ -84,10 +84,131 @@ export const numericFields = {
   healthCheckTimeoutSeconds: { tab: 'monitor', section: 'probeSettings', min: 1, max: 30 }
 };
 
-export const ENCRYPTED_PROTOCOLS = new Set(['vless', 'shadowsocks', 'hysteria2']);
+export const ENCRYPTED_PROTOCOL_LIST = ['vless', 'vless_ws', 'shadowsocks', 'hysteria2', 'trojan', 'vmess', 'tuic', 'anytls'];
+export const LOCAL_PROTOCOL_LIST = ['mixed', 'socks5', 'http'];
+export const ALL_GATEWAY_PROTOCOLS = [...ENCRYPTED_PROTOCOL_LIST, ...LOCAL_PROTOCOL_LIST];
+
+export const ENCRYPTED_PROTOCOLS = new Set(ENCRYPTED_PROTOCOL_LIST);
+
+export const GATEWAY_PROTOCOL_META = {
+  vless: {
+    transports: ['tcp'],
+    defaultPort: 1443,
+    quickRelayPort: 1443,
+    udpMode: 'tunnel',
+    badge: 'certFree'
+  },
+  vless_ws: {
+    transports: ['tcp'],
+    defaultPort: 2053,
+    quickRelayPort: 12053,
+    udpMode: 'tunnel',
+    defaultWsPath: '/ws',
+    badge: 'cdnReady'
+  },
+  shadowsocks: {
+    transports: ['tcp', 'udp'],
+    defaultPort: 8388,
+    quickRelayPort: 18388,
+    udpMode: 'native',
+    badge: 'ss2022'
+  },
+  hysteria2: {
+    transports: ['udp'],
+    defaultPort: 8443,
+    quickRelayPort: 18443,
+    udpMode: 'native',
+    badge: 'udpFast'
+  },
+  trojan: {
+    transports: ['tcp'],
+    defaultPort: 2443,
+    quickRelayPort: 12443,
+    udpMode: 'tunnel',
+    defaultWsPath: '/trojan',
+    badge: 'tlsCompat'
+  },
+  vmess: {
+    transports: ['tcp'],
+    defaultPort: 3443,
+    quickRelayPort: 13443,
+    udpMode: 'tunnel',
+    defaultWsPath: '/vmess',
+    badge: 'wsCompat'
+  },
+  tuic: {
+    transports: ['udp'],
+    defaultPort: 9443,
+    quickRelayPort: 19443,
+    udpMode: 'native',
+    badge: 'quicUdp'
+  },
+  anytls: {
+    transports: ['tcp'],
+    defaultPort: 7443,
+    quickRelayPort: 17443,
+    udpMode: 'tunnel',
+    badge: 'antiDetect'
+  },
+  mixed: {
+    transports: ['tcp'],
+    defaultPort: 7890,
+    udpMode: 'none'
+  },
+  socks5: {
+    transports: ['tcp'],
+    defaultPort: 1080,
+    udpMode: 'none'
+  },
+  http: {
+    transports: ['tcp'],
+    defaultPort: 8080,
+    udpMode: 'none'
+  }
+};
+
+const UDP_CHIP_COLOR_BY_MODE = {
+  native: 'success',
+  tunnel: 'info'
+};
+
+export function getUdpChipColor(udpMode) {
+  return UDP_CHIP_COLOR_BY_MODE[udpMode] ?? 'default';
+}
+
+export function getDefaultWsPath(protocol) {
+  return GATEWAY_PROTOCOL_META[String(protocol || '').toLowerCase()]?.defaultWsPath || '/ws';
+}
 
 export function isEncryptedProtocol(protocol) {
   return ENCRYPTED_PROTOCOLS.has(String(protocol || '').toLowerCase());
+}
+
+export function getListenerTransports(protocol, protocolOptions) {
+  const key = String(protocol || 'socks5').toLowerCase();
+  if (key === 'shadowsocks') {
+    return protocolOptions?.udpEnabled === false ? ['tcp'] : ['tcp', 'udp'];
+  }
+  return GATEWAY_PROTOCOL_META[key]?.transports || ['tcp'];
+}
+
+export function getListenerUdpCapability(listenerOrProtocol, protocolOptions) {
+  if (listenerOrProtocol && typeof listenerOrProtocol === 'object') {
+    if (listenerOrProtocol.udpMode) {
+      return {
+        supportsUdp: listenerOrProtocol.udpMode !== 'none',
+        udpMode: listenerOrProtocol.udpMode
+      };
+    }
+    return getListenerUdpCapability(listenerOrProtocol.protocol, listenerOrProtocol.protocolOptions);
+  }
+  const key = String(listenerOrProtocol || 'socks5').toLowerCase();
+  if (key === 'shadowsocks') {
+    const enabled = protocolOptions?.udpEnabled !== false;
+    return { supportsUdp: enabled, udpMode: enabled ? 'native' : 'none' };
+  }
+  const mode = GATEWAY_PROTOCOL_META[key]?.udpMode || 'none';
+  return { supportsUdp: mode !== 'none', udpMode: mode };
 }
 
 export function requiresSharedCredentials(settings, listeners = []) {

@@ -444,3 +444,234 @@ func TestGatewayQuickRelayAPI(t *testing.T) {
 		t.Fatalf("unexpected materialized node: %+v", resp.Data.Nodes[0])
 	}
 }
+
+func TestGatewayDockerPortConflictAndTemplateValidationAndPartialUpdates(t *testing.T) {
+	r := setupGatewaySubscriptionTestRouter(t)
+	group := r.Group("/api/v1/socks5")
+	group.Use(func(c *gin.Context) {
+		c.Set("username", "admin")
+		c.Next()
+	})
+	{
+		group.PUT("/routing-profiles/:id", UpdateSocks5RoutingProfile)
+		group.PUT("/accounts/:id", UpdateSocks5Account)
+		group.DELETE("/accounts/:id", DeleteSocks5Account)
+	}
+
+	base, err := socks5service.SaveConfig(socks5service.Config{
+		Enabled: false, ListenAddress: "127.0.0.1", Port: 1080, PublicHost: "relay.example.com", RequireAuth: false,
+	})
+	if err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	// 1. Remote template URLs must be rejected on subscription create (#14).
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/proxy-gateway/subscriptions", bytes.NewBufferString(`{
+		"name": "Remote Surge",
+		"enabled": true,
+		"surgeTemplate": "https://evil.example/hang.conf"
+	}`)))
+	var remoteResp struct {
+		Code int `json:"code"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &remoteResp)
+	if remoteResp.Code == 200 {
+		t.Fatalf("expected remote surgeTemplate URL to be rejected, got %s", w.Body.String())
+	}
+
+	// 2. Host port conflict across two enabled listeners must fail GET /docker-ports with conflict details (#2).
+	if _, err := socks5service.CreateListener(base, socks5service.ListenerSpec{
+		ID: "vless_c1", Protocol: socks5service.ProtocolVLESS, Enabled: true,
+		ListenAddress: "0.0.0.0", Port: 1443, PublicPort: 443,
+	}); err != nil {
+		t.Fatalf("CreateListener vless_c1: %v", err)
+	}
+	if _, err := socks5service.CreateListener(base, socks5service.ListenerSpec{
+		ID: "ss_c2", Protocol: socks5service.ProtocolShadowsocks, Enabled: true,
+		ListenAddress: "0.0.0.0", Port: 8388, PublicPort: 443,
+	}); err != nil {
+		t.Fatalf("CreateListener ss_c2: %v", err)
+	}
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/proxy-gateway/docker-ports", nil))
+	var dockerResp struct {
+		Code int `json:"code"`
+		Data struct {
+			Conflicts []socks5service.DockerPortConflict `json:"conflicts"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &dockerResp); err != nil {
+		t.Fatalf("unmarshal docker-ports response: %v body=%s", err, w.Body.String())
+	}
+	if dockerResp.Code == 200 || len(dockerResp.Data.Conflicts) != 1 {
+		t.Fatalf("expected docker-ports to fail with 1 conflict, got code=%d conflicts=%+v body=%s", dockerResp.Code, dockerResp.Data.Conflicts, w.Body.String())
+	}
+
+	// 3. PUT /routing-profiles/:id without candidateNodeIds must preserve existing pinned CandidateNodeIDs (#26).
+	if _, err := socks5service.CreateRoutingProfile(base, socks5service.RoutingProfile{
+		ID: "pinned_api", Name: "Pinned", Enabled: true, Selection: "smart", CandidateNodeIDs: []int{5, 9},
+	}); err != nil {
+		t.Fatalf("CreateRoutingProfile: %v", err)
+	}
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/socks5/routing-profiles/pinned_api", bytes.NewBufferString(`{
+		"name": "Pinned Renamed",
+		"enabled": true,
+		"selection": "smart"
+	}`)))
+	var profResp struct {
+		Code int                          `json:"code"`
+		Data socks5service.RoutingProfile `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &profResp); err != nil || profResp.Code != 200 {
+		t.Fatalf("PUT /routing-profiles failed: err=%v body=%s", err, w.Body.String())
+	}
+	if len(profResp.Data.CandidateNodeIDs) != 2 || profResp.Data.CandidateNodeIDs[0] != 5 || profResp.Data.CandidateNodeIDs[1] != 9 {
+		t.Fatalf("expected PUT without candidateNodeIds to preserve [5 9], got %v", profResp.Data.CandidateNodeIDs)
+	}
+
+	// 4. PUT /accounts/:id without displayName must preserve existing DisplayName (#20).
+	if _, err := socks5service.CreateAccount(base, socks5service.Account{
+		ID: "acc_keep", Username: "acc_keep", DisplayName: "日本专线", ProfileID: "pinned_api", Enabled: true,
+	}); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/socks5/accounts/acc_keep", bytes.NewBufferString(`{
+		"username": "acc_keep",
+		"profileId": "pinned_api",
+		"enabled": true
+	}`)))
+	var accResp struct {
+		Code int                         `json:"code"`
+		Data socks5service.PublicAccount `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &accResp); err != nil || accResp.Code != 200 {
+		t.Fatalf("PUT /accounts failed: err=%v body=%s", err, w.Body.String())
+	}
+	if accResp.Data.DisplayName != "日本专线" {
+		t.Fatalf("expected PUT /accounts without displayName to preserve 日本专线, got %q", accResp.Data.DisplayName)
+	}
+
+	// 5. #22: PUT /routing-profiles/:id with non-positive candidateNodeIds must fail and keep [5 9] intact.
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/socks5/routing-profiles/pinned_api", bytes.NewBufferString(`{
+		"name": "Pinned Invalid IDs",
+		"enabled": true,
+		"selection": "smart",
+		"candidateNodeIds": [-1]
+	}`)))
+	var badProfResp struct {
+		Code int `json:"code"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &badProfResp)
+	if badProfResp.Code == 200 {
+		t.Fatalf("expected PUT /routing-profiles with candidateNodeIds=[-1] to fail, got %s", w.Body.String())
+	}
+	profilesAfter, err := socks5service.ListRoutingProfiles(base)
+	if err != nil {
+		t.Fatalf("ListRoutingProfiles: %v", err)
+	}
+	for _, p := range profilesAfter {
+		if p.ID == "pinned_api" && (len(p.CandidateNodeIDs) != 2 || p.CandidateNodeIDs[0] != 5 || p.CandidateNodeIDs[1] != 9) {
+			t.Fatalf("invalid PUT wiped pinned_api candidateNodeIds: got %v", p.CandidateNodeIDs)
+		}
+	}
+
+	// 6. #6: A legacy remote surgeTemplate in DB must NOT break ?client=uri or ?client=clash downloads.
+	legacySub := &models.GatewaySubscription{
+		Name:          "Legacy Remote Surge",
+		Token:         "legacy-remote-surge-token",
+		Enabled:       true,
+		ListenerIDs:   `["vless_c1"]`,
+		AccountIDs:    `["acc_keep"]`,
+		SurgeTemplate: "https://legacy.example/remote.conf",
+	}
+	if err := database.DB.Create(legacySub).Error; err != nil {
+		t.Fatalf("insert legacySub: %v", err)
+	}
+	if err := models.InitGatewaySubscriptionCache(); err != nil {
+		t.Fatalf("InitGatewaySubscriptionCache: %v", err)
+	}
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/c/gateway?token="+legacySub.Token+"&client=uri", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "vless://") {
+		t.Fatalf("expected ?client=uri to succeed despite legacy remote surgeTemplate, got %d %q", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/c/gateway?token="+legacySub.Token+"&client=clash", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "proxies:") || strings.Contains(w.Body.String(), "网关模板初始化失败") {
+		t.Fatalf("expected ?client=clash to succeed despite legacy remote surgeTemplate, got %d %q", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/c/gateway?token="+legacySub.Token+"&client=surge", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "网关模板初始化失败") {
+		t.Fatalf("expected ?client=surge to fail cleanly on legacy remote surgeTemplate, got %d %q", w.Code, w.Body.String())
+	}
+
+	// 7. DELETE /accounts/:id?deleteProfile=true deletes an exclusive custom profile and keeps a shared one.
+	if _, err := socks5service.CreateRoutingProfile(base, socks5service.RoutingProfile{
+		ID: "qr_solo", Name: "Solo Relay", Enabled: true, Selection: "best",
+	}); err != nil {
+		t.Fatalf("CreateRoutingProfile qr_solo: %v", err)
+	}
+	if _, err := socks5service.CreateAccount(base, socks5service.Account{
+		ID: "acc_solo", Username: "acc_solo", ProfileID: "qr_solo", Enabled: true,
+	}); err != nil {
+		t.Fatalf("CreateAccount acc_solo: %v", err)
+	}
+	if _, err := socks5service.CreateAccount(base, socks5service.Account{
+		ID: "acc_shared_2", Username: "acc_shared_2", ProfileID: "pinned_api", Enabled: true,
+	}); err != nil {
+		t.Fatalf("CreateAccount acc_shared_2: %v", err)
+	}
+
+	// Exclusive custom profile -> deleted alongside account.
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/v1/socks5/accounts/acc_solo?deleteProfile=true", nil))
+	var delSoloResp struct {
+		Code int `json:"code"`
+		Data struct {
+			ProfileDeleted bool `json:"profileDeleted"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &delSoloResp); err != nil || delSoloResp.Code != 200 || !delSoloResp.Data.ProfileDeleted {
+		t.Fatalf("expected acc_solo delete with deleteProfile=true to delete qr_solo, got err=%v body=%s", err, w.Body.String())
+	}
+	profilesAfterDel, err := socks5service.ListRoutingProfiles(base)
+	if err != nil {
+		t.Fatalf("ListRoutingProfiles: %v", err)
+	}
+	for _, p := range profilesAfterDel {
+		if p.ID == "qr_solo" {
+			t.Fatalf("expected qr_solo to be deleted along with acc_solo")
+		}
+	}
+
+	// Shared custom profile (still referenced by acc_keep) -> account deleted, profile safely preserved.
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/v1/socks5/accounts/acc_shared_2?deleteProfile=true", nil))
+	var delSharedResp struct {
+		Code int `json:"code"`
+		Data struct {
+			ProfileDeleted bool `json:"profileDeleted"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &delSharedResp); err != nil || delSharedResp.Code != 200 || delSharedResp.Data.ProfileDeleted {
+		t.Fatalf("expected acc_shared_2 delete to preserve shared pinned_api, got err=%v body=%s", err, w.Body.String())
+	}
+	profilesAfterShared, err := socks5service.ListRoutingProfiles(base)
+	if err != nil {
+		t.Fatalf("ListRoutingProfiles: %v", err)
+	}
+	foundShared := false
+	for _, p := range profilesAfterShared {
+		if p.ID == "pinned_api" {
+			foundShared = true
+		}
+	}
+	if !foundShared {
+		t.Fatalf("expected shared pinned_api profile to remain after deleting one of two accounts")
+	}
+}

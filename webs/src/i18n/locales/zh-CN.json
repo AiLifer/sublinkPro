@@ -1125,11 +1125,13 @@
         "accountCreated": "代理账号已创建",
         "accountUpdated": "代理账号已更新",
         "accountDeleted": "代理账号已删除",
+        "accountDeletedWithProfile": "代理账号及关联路由策略已删除",
         "invalidAccount": "代理账号 ID 无效",
         "protocolsLoaded": "入站协议列表已加载",
         "keygenSuccess": "密钥生成成功",
         "keygenFailed": "生成密钥失败：{{message}}",
         "dockerPortsLoaded": "Docker 端口映射已生成",
+        "dockerPortConflict": "检测到宿主机端口冲突: {{conflicts}}",
         "exportLinksLoaded": "节点链接已生成",
         "exportLinksFailed": "导出节点链接失败：{{message}}",
         "subscriptionsLoaded": "网关订阅已加载",
@@ -1174,11 +1176,17 @@
         "ss2022Key256Pending": "已生成新 256-bit 密钥（保存生效）",
         "profile": "路由策略",
         "enabled": "启用此账号",
-        "deleteConfirm": "确认删除代理账号“{{username}}”？使用该账号的新连接将被拒绝。",
+        "deleteTitle": "删除独立账号",
+        "deleting": "删除中...",
+        "deleteConfirm": "确认删除代理账号“{{username}}”？删除后该账号的代理凭据及对应订阅节点将立即失效。",
+        "deleteLinkedProfileLabel": "同时删除关联的自定义路由策略「{{name}} ({{id}})」",
+        "deleteLinkedProfileHelper": "该策略当前仅被此账号引用，可一并清理避免残留孤立策略。",
+        "linkedProfileKeptHint": "关联的自定义策略「{{name}} ({{id}})」仍被其他账号或监听入口引用，将自动保留。",
         "messages": {
           "created": "代理账号已创建",
           "updated": "代理账号已更新",
-          "deleted": "代理账号已删除"
+          "deleted": "代理账号已删除",
+          "deletedWithProfile": "代理账号及关联路由策略已删除"
         }
       },
       "docker": {
@@ -1243,13 +1251,15 @@
       },
       "listeners": {
         "title": "代理监听入口",
-        "subheader": "支持公网加密协议（VLESS Reality、Shadowsocks、Hysteria2）与本地代理（Mixed、SOCKS5、HTTP），同一端口多用户自动路由分流。",
+        "subheader": "支持 8 种公网加密协议（VLESS Reality、VLESS TLS、Shadowsocks、Hysteria2、Trojan、VMess、TUIC、AnyTLS）与本地代理（Mixed、SOCKS5、HTTP），同一端口多用户自动路由分流。",
         "create": "新增监听入口",
         "empty": "暂无监听入口。",
         "createTitle": "新增监听入口",
         "editTitle": "编辑监听入口",
         "id": "入口 ID",
-        "idHelper": "1-32 位小写字母、数字、下划线或连字符，创建后不可修改。",
+        "idHelper": "1-32 位小写字母、数字、下划线或连字符，修改后自动同步关联订阅与运行时状态。",
+        "idRenameHelper": "将同步更新关联网关订阅并迁移当前运行时状态。",
+        "idDuplicate": "该入口 ID 已存在，请使用其他标识。",
         "address": "监听地址",
         "listenAddressEncryptedHelper": "Docker 公网部署建议使用 0.0.0.0。",
         "port": "容器监听端口",
@@ -1281,12 +1291,67 @@
         "exportLinksTitle": "导出节点链接：{{id}}",
         "noExportedNodes": "暂无可导出节点，请确认已配置公网地址并存在启用账号。",
         "copyAllLinks": "复制全部链接",
-        "protocolGroupEncrypted": "公网加密入站（推荐 · 支持多用户与订阅导出）",
+        "protocolGroupEncrypted": "公网加密入站（推荐 · 支持多用户、UDP 转发与订阅导出）",
         "protocolGroupLocal": "本机 / 内网明文入站",
+        "localProtocolUdpHint": "本地 SOCKS5 / HTTP / Mixed 入站仅支持 TCP，不支持 UDP 转发。",
+        "tlsSectionTitle": "TLS 证书与安全配置",
+        "tlsModeNone": "不启用外层 TLS（协议自带 AEAD 加密 / 反代源站）",
+        "customPemNoPinHelper": "自定义 PEM 证书不导出 pinSHA256 指纹，证书续期后客户端无需重新导入链接。",
+        "disableCertPin": "不导出证书指纹（过 Cloudflare CDN / 反代开启）",
+        "disableCertPinHelper": "开启后导出链接和 Clash 配置将省略 pcs / pinSHA256 指纹，避免过 CDN 时 Clash 报证书指纹不匹配；套 CF（Full 模式）时还可关闭下方跳过 CA 校验。",
+        "certPinOmittedTag": "导出已省略",
+        "transportMode": "传输方式",
+        "udpCapability": {
+          "short": {
+            "native": "UDP 原生",
+            "tunnel": "UDP 隧道",
+            "none": "仅 TCP"
+          },
+          "tooltip": {
+            "native": "支持原生 UDP / QUIC 转发；请确保 VPS 防火墙与 Docker 放行对应 UDP 端口。",
+            "tunnel": "支持 UDP 转发（经 TCP/TLS 隧道承载），Docker 与防火墙仅需放行 TCP 端口。",
+            "none": "此入口当前不支持 UDP 转发（仅转发 TCP 流量）。"
+          },
+          "preview": {
+            "native": "UDP 转发：支持（原生 UDP / QUIC，请确保宿主机与 Docker 映射放行 UDP 端口）",
+            "tunnel": "UDP 转发：支持（经 TCP/TLS 隧道承载，无需放行宿主机 UDP 端口）",
+            "none": "UDP 转发：不支持（仅 TCP）"
+          }
+        },
         "badges": {
-          "certFree": "免域名免证书 · 抗封锁主力",
-          "ss2022": "SS-2022 多用户 · TCP+UDP",
-          "udpFast": "QUIC 弱网加速 · 支持一键自签"
+          "certFree": "免域名免证书",
+          "cdnReady": "WS / TCP + TLS",
+          "ss2022": "SS-2022 多用户",
+          "udpFast": "QUIC 弱网加速",
+          "tlsCompat": "标准 TLS 伪装",
+          "wsCompat": "广泛兼容 · AEAD",
+          "quicUdp": "QUIC 原生 UDP",
+          "antiDetect": "TLS 填充抗识别"
+        },
+        "ws": {
+          "path": "WebSocket 路径 (Path)",
+          "pathHelper": "以 / 开头，例如 /v1；若贴入 ?ed=2048 会自动拆分到下方 0-RTT 参数。",
+          "host": "WebSocket Host（可选）",
+          "hostHelper": "过 CDN 或反代时填你的域名，留空默认同 SNI 或公网地址。",
+          "maxEarlyData": "0-RTT Early Data（字节，ed）",
+          "maxEarlyDataHelper": "过 Cloudflare CDN 推荐填 2048（填 0 关闭）；服务端自动兼容有无 Early Data。",
+          "earlyDataHeader": "Early Data 请求头",
+          "earlyDataHeaderHelper": "标准值为 Sec-WebSocket-Protocol，导出到 Clash/Sing-box 与 URI。",
+          "earlyDataPresetCf": "2048 · CF 推荐",
+          "earlyDataPresetOff": "0 · 关闭",
+          "cfPortReady": "公网端口 {{port}} 在 Cloudflare CDN 代理支持范围内；如需 CF 优选加速，可将「独立公网域名 / IP」填为优选地址，SNI 与 Host 填你的 CF 域名。",
+          "cfPortHint": "如需套 Cloudflare CDN，请将公网端口改为 {{ports}}（当前为 {{port}}）；套 CF 时推荐上传 CF 源站 PEM 证书并开启 Full (strict)。",
+          "clientCompatHint": "客户端兼容性：服务端原生兼容 0-RTT Early Data；客户端请勿开启 Mux 填充（Padding）或 TCP Brutal。"
+        },
+        "tuic": {
+          "congestionControl": "拥塞控制算法",
+          "udpRelayMode": "UDP 中继模式",
+          "selfSignedAllowInsecureLocked": "TUIC 自签证书模式不支持导出 pinSHA256，已固定开启跳过 CA 校验；如需严格校验证书请切换自定义 PEM。"
+        },
+        "anytls": {
+          "paddingScheme": "Padding Scheme（可选）",
+          "paddingPlaceholder": "留空使用 mihomo 默认填充策略",
+          "paddingHelper": "自定义 AnyTLS 流量填充规则，一般留空即可。"
         },
         "vless": {
           "dest": "伪装目标 (dest)",
@@ -1342,8 +1407,13 @@
           "http": "HTTP",
           "mixed": "Mixed（SOCKS5 + HTTP）",
           "vless": "VLESS Reality",
+          "vless_ws": "VLESS TLS（WS / TCP）",
           "shadowsocks": "Shadowsocks",
-          "hysteria2": "Hysteria2"
+          "hysteria2": "Hysteria2",
+          "trojan": "Trojan",
+          "vmess": "VMess",
+          "tuic": "TUIC v5",
+          "anytls": "AnyTLS"
         }
       }
     },
@@ -3046,14 +3116,24 @@
       "containerPortHelper": "容器内实际监听端口。",
       "publicPortShortHelper": "宿主机映射端口不同时填写，留空同监听端口。",
       "autoGenHints": {
-        "shadowsocks": "将自动生成 SS-2022 服务端与账号密钥，支持 TCP 与 UDP 转发。",
-        "hysteria2": "将自动生成自签 TLS 证书与 pinSHA256 指纹，请确保防火墙放行 UDP。",
-        "vless": "将自动生成 Reality X25519 密钥对与 Short ID，免域名免证书（TCP）。"
+        "shadowsocks": "自动生成 SS-2022 服务端与账号密钥，支持原生 TCP + UDP（需放行 UDP 端口）。",
+        "hysteria2": "自动生成自签 TLS 证书与 pinSHA256，原生 QUIC/UDP（需确保防火墙与本地网络放行 UDP）。",
+        "vless": "自动生成 Reality X25519 密钥对与 Short ID，免证书；经 TCP 隧道承载 UDP，无需放行 UDP 端口。",
+        "vless_ws": "自动生成自签 TLS 证书（默认 WS /ws，可在网关编辑切换为 TCP+Vision）；经 TCP/TLS 隧道承载 UDP，无需放行 UDP 端口。",
+        "trojan": "自动生成自签 TLS 证书并按账号密码认证；经 TLS/TCP 隧道承载 UDP，无需放行 UDP 端口。",
+        "vmess": "默认 VMess AEAD + WebSocket（/vmess），免自签证书报错；经 TCP 隧道承载 UDP，无需放行 UDP 端口。",
+        "tuic": "自动生成自签 TLS 证书，按账号 UUID + 密码认证，原生 QUIC/UDP（需放行 UDP 端口）。",
+        "anytls": "自动生成自签 TLS 证书并支持抗识别填充；经 TLS/TCP UoT 承载 UDP，无需放行 UDP 端口。"
       },
       "protocolOptions": {
-        "shadowsocks": "Shadowsocks（TCP + UDP · 通用稳定）",
-        "hysteria2": "Hysteria2（仅 UDP / QUIC · 弱网加速）",
-        "vless": "VLESS Reality（仅 TCP · 免域名免证书）"
+        "vless": "VLESS Reality（TCP · 免域名免证书 · UDP 隧道）",
+        "vless_ws": "VLESS TLS（WS / TCP · 自签/自定义证书 · UDP 隧道）",
+        "shadowsocks": "Shadowsocks（TCP + UDP · 通用稳定 · UDP 原生）",
+        "hysteria2": "Hysteria2（仅 UDP / QUIC · 弱网加速 · UDP 原生）",
+        "trojan": "Trojan（TCP / TLS · 广泛兼容 · UDP 隧道）",
+        "vmess": "VMess（TCP / WS · AEAD 免证书报错 · UDP 隧道）",
+        "tuic": "TUIC v5（仅 UDP / QUIC · BBR · UDP 原生）",
+        "anytls": "AnyTLS（TCP / TLS · 填充抗识别 · UDP 隧道）"
       },
       "publicHostRequiredHelper": "填写 VPS 公网域名或 IP（不含 http:// 与端口），用于生成客户端直连地址。",
       "publicHostActive": "将使用当前网关公网地址：{{host}}",

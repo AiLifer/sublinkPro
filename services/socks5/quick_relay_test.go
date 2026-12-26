@@ -196,8 +196,8 @@ func TestQuickCreateRelaySingleNodeNewListenerAndRollbackOnApplyFailure(t *testi
 	if err != nil {
 		t.Fatalf("QuickCreateRelay with new listener failed: %v", err)
 	}
-	if res.CreatedListener == nil || res.CreatedListener.Port != 18388 {
-		t.Fatalf("expected created listener on 18388, got %+v", res.CreatedListener)
+	if res.CreatedListener == nil || res.CreatedListener.Port != 18388 || !strings.HasPrefix(res.CreatedListener.ID, "relay_") {
+		t.Fatalf("expected created listener on 18388 with relay_ ID prefix, got %+v", res.CreatedListener)
 	}
 	if !strings.Contains(res.ComposeSnippet, "28388:18388/tcp") || !strings.Contains(res.ComposeSnippet, "28388:18388/udp") {
 		t.Fatalf("expected TCP+UDP compose snippet for new SS listener, got %q", res.ComposeSnippet)

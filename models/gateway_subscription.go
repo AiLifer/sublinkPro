@@ -132,6 +132,12 @@ func (s *GatewaySubscription) prepareForSave(recomputeExpireDays bool) error {
 	}
 	s.ClashTemplate = strings.TrimSpace(s.ClashTemplate)
 	s.SurgeTemplate = strings.TrimSpace(s.SurgeTemplate)
+	if err := validateGatewayTemplatePath(s.ClashTemplate, "clash"); err != nil {
+		return err
+	}
+	if err := validateGatewayTemplatePath(s.SurgeTemplate, "surge"); err != nil {
+		return err
+	}
 	s.ListenerIDList = normalizeGatewayIDList(s.ListenerIDList)
 	s.AccountIDList = normalizeGatewayIDList(s.AccountIDList)
 	s.ListenerIDs = encodeGatewayIDList(s.ListenerIDList)
@@ -156,6 +162,19 @@ func (s *GatewaySubscription) prepareForSave(recomputeExpireDays bool) error {
 		s.ExpireDays = 0
 	default:
 		return errors.New("invalid expire type")
+	}
+	return nil
+}
+
+func validateGatewayTemplatePath(raw, kind string) error {
+	if raw == "" {
+		return nil
+	}
+	if strings.Contains(raw, "://") {
+		return errors.New("gateway " + kind + " template must be a local template path, remote URLs are not allowed")
+	}
+	if strings.Contains(raw, "..") {
+		return errors.New("gateway " + kind + " template path cannot contain parent directory traversal")
 	}
 	return nil
 }
@@ -236,6 +255,113 @@ func DeleteGatewaySubscription(id int) error {
 		return gorm.ErrRecordNotFound
 	}
 	gatewaySubCache.Delete(id)
+	return nil
+}
+
+// RenameGatewaySubscriptionListenerID replaces references to oldID with newID across all
+// persisted gateway subscriptions in a single transaction, returning each affected
+// subscription's original listener ID list so callers can roll back exactly on apply failure.
+func RenameGatewaySubscriptionListenerID(oldID, newID string) (map[int][]string, error) {
+	oldID = strings.ToLower(strings.TrimSpace(oldID))
+	newID = strings.ToLower(strings.TrimSpace(newID))
+	if oldID == "" || newID == "" || oldID == newID {
+		return nil, nil
+	}
+	gatewaySubCacheRefreshMu.Lock()
+	defer gatewaySubCacheRefreshMu.Unlock()
+	if database.DB == nil {
+		return nil, nil
+	}
+	var rows []GatewaySubscription
+	if err := database.DB.Order("id ASC").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	previous := make(map[int][]string)
+	updated := make([]GatewaySubscription, 0)
+	now := time.Now()
+	for _, row := range rows {
+		orig := decodeGatewayIDList(row.ListenerIDs)
+		changed := false
+		replaced := make([]string, 0, len(orig))
+		for _, id := range orig {
+			if id == oldID {
+				replaced = append(replaced, newID)
+				changed = true
+			} else {
+				replaced = append(replaced, id)
+			}
+		}
+		if !changed {
+			continue
+		}
+		previous[row.ID] = orig
+		row.ListenerIDList = normalizeGatewayIDList(replaced)
+		row.ListenerIDs = encodeGatewayIDList(row.ListenerIDList)
+		row.UpdatedAt = now
+		updated = append(updated, row)
+	}
+	if len(updated) == 0 {
+		return nil, nil
+	}
+	if err := database.DB.Transaction(func(tx *gorm.DB) error {
+		for _, row := range updated {
+			if err := tx.Model(&GatewaySubscription{}).Where("id = ?", row.ID).Updates(map[string]any{
+				"listener_ids": row.ListenerIDs,
+				"updated_at":   row.UpdatedAt,
+			}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	for _, row := range updated {
+		gatewaySubCache.Set(row.ID, hydrateGatewaySubscription(row))
+	}
+	return previous, nil
+}
+
+// RestoreGatewaySubscriptionListenerIDs restores listener ID lists captured before a failed rename.
+func RestoreGatewaySubscriptionListenerIDs(previous map[int][]string) error {
+	if len(previous) == 0 {
+		return nil
+	}
+	gatewaySubCacheRefreshMu.Lock()
+	defer gatewaySubCacheRefreshMu.Unlock()
+	if database.DB == nil {
+		return nil
+	}
+	ids := make([]int, 0, len(previous))
+	for id := range previous {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	now := time.Now()
+	encodedByID := make(map[int]string, len(ids))
+	for _, id := range ids {
+		encodedByID[id] = encodeGatewayIDList(previous[id])
+	}
+	if err := database.DB.Transaction(func(tx *gorm.DB) error {
+		for _, id := range ids {
+			if err := tx.Model(&GatewaySubscription{}).Where("id = ?", id).Updates(map[string]any{
+				"listener_ids": encodedByID[id],
+				"updated_at":   now,
+			}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	var refreshed []GatewaySubscription
+	if err := database.DB.Where("id IN ?", ids).Find(&refreshed).Error; err != nil {
+		return err
+	}
+	for _, row := range refreshed {
+		gatewaySubCache.Set(row.ID, hydrateGatewaySubscription(row))
+	}
 	return nil
 }
 

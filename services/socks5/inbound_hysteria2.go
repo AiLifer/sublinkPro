@@ -1,7 +1,6 @@
 package socks5
 
 import (
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"strconv"
@@ -11,12 +10,6 @@ import (
 
 	"github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/listener/inbound"
-)
-
-const (
-	tlsModeSelfSigned = "self_signed"
-	tlsModeCustomPEM  = "custom_pem"
-	defaultHY2SNI     = "bing.com"
 )
 
 type hysteria2InboundHandler struct{}
@@ -35,6 +28,8 @@ func (h *hysteria2InboundHandler) Meta() InboundProtocolMeta {
 		SupportsMultiUser: true,
 		SupportsExport:    true,
 		RequiresCert:      true,
+		SupportsUDP:       true,
+		UDPMode:           UDPModeNative,
 		Badge:             "udpFast",
 	}
 }
@@ -43,62 +38,16 @@ func (h *hysteria2InboundHandler) Transports(_ ListenerProtocolOptions) []Transp
 	return []TransportProtocol{TransportUDP}
 }
 
+func (h *hysteria2InboundHandler) SupportsUDP(_ ListenerProtocolOptions) (bool, string) {
+	return true, UDPModeNative
+}
+
 func (h *hysteria2InboundHandler) NormalizeOptions(input ListenerProtocolOptions, existing *ListenerProtocolOptions) (ListenerProtocolOptions, error) {
-	mode := strings.ToLower(strings.TrimSpace(input.TLSMode))
-	if mode == "" {
-		if existing != nil && existing.TLSMode != "" {
-			mode = existing.TLSMode
-		} else {
-			mode = tlsModeSelfSigned
-		}
-	}
-	if mode != tlsModeSelfSigned && mode != tlsModeCustomPEM {
-		return input, errors.New("Hysteria2 TLS mode must be self_signed or custom_pem")
-	}
-
-	sni := strings.TrimSpace(input.TLSSNI)
-	if sni == "" {
-		if existing != nil && strings.TrimSpace(existing.TLSSNI) != "" {
-			sni = strings.TrimSpace(existing.TLSSNI)
-		} else {
-			sni = defaultHY2SNI
-		}
-	}
-
-	certPEM := strings.TrimSpace(input.TLSCertificate)
-	keyPEM := strings.TrimSpace(input.TLSPrivateKey)
-	if certPEM == "" && keyPEM == "" && existing != nil && existing.TLSMode == mode {
-		certPEM = strings.TrimSpace(existing.TLSCertificate)
-		keyPEM = strings.TrimSpace(existing.TLSPrivateKey)
-	}
-	if certPEM == "" && keyPEM == "" {
-		if mode == tlsModeCustomPEM {
-			return input, errors.New("Hysteria2 custom PEM mode requires both certificate and private key")
-		}
-		var err error
-		certPEM, keyPEM, _, err = GenerateSelfSignedCert(sni)
-		if err != nil {
-			return input, err
-		}
-	} else {
-		if certPEM == "" || keyPEM == "" {
-			return input, errors.New("Hysteria2 requires both TLS certificate PEM and private key PEM")
-		}
-		if _, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM)); err != nil {
-			return input, fmt.Errorf("invalid Hysteria2 TLS certificate/key pair: %w", err)
-		}
-	}
-	fp, err := ComputeCertSHA256Fingerprint(certPEM)
+	tlsOpts, err := normalizeInboundTLSOptions("Hysteria2", input, existing, tlsModeSelfSigned, false)
 	if err != nil {
 		return input, err
 	}
-
-	allowInsecure := mode == tlsModeSelfSigned
-	if input.AllowInsecure != nil {
-		allowInsecure = *input.AllowInsecure
-	} else if existing != nil && existing.AllowInsecure != nil && mode == existing.TLSMode {
-		allowInsecure = *existing.AllowInsecure
-	}
+	allowInsecure := tlsOpts.AllowInsecure
 
 	obfs := strings.ToLower(strings.TrimSpace(input.Obfs))
 	obfsPass := strings.TrimSpace(input.ObfsPassword)
@@ -128,11 +77,12 @@ func (h *hysteria2InboundHandler) NormalizeOptions(input ListenerProtocolOptions
 	}
 
 	return ListenerProtocolOptions{
-		TLSMode:         mode,
-		TLSCertificate:  certPEM,
-		TLSPrivateKey:   keyPEM,
-		TLSSNI:          sni,
-		CertFingerprint: fp,
+		TLSMode:         tlsOpts.Mode,
+		TLSCertificate:  tlsOpts.Certificate,
+		TLSPrivateKey:   tlsOpts.PrivateKey,
+		TLSSNI:          tlsOpts.SNI,
+		CertFingerprint: tlsOpts.Fingerprint,
+		DisableCertPin:  tlsOpts.DisableCertPin,
 		AllowInsecure:   &allowInsecure,
 		Obfs:            obfs,
 		ObfsPassword:    obfsPass,
@@ -176,6 +126,7 @@ func (h *hysteria2InboundHandler) SanitizePublic(opts ListenerProtocolOptions) L
 		TLSMode:         opts.TLSMode,
 		TLSSNI:          opts.TLSSNI,
 		CertFingerprint: opts.CertFingerprint,
+		DisableCertPin:  opts.DisableCertPin,
 		AllowInsecure:   &allowInsecure,
 		Obfs:            opts.Obfs,
 		UpMbps:          opts.UpMbps,
@@ -258,6 +209,7 @@ func (h *hysteria2InboundHandler) MaterializeLink(spec ListenerSpec, account Acc
 	if sni == "" {
 		sni = publicHost
 	}
+	fingerprint := exportedCertFingerprint(opts)
 	hy2 := protocol.HY2{
 		Name:         nodeName,
 		Host:         publicHost,
@@ -265,7 +217,7 @@ func (h *hysteria2InboundHandler) MaterializeLink(spec ListenerSpec, account Acc
 		Password:     account.Password,
 		Sni:          sni,
 		Insecure:     insecure,
-		Fingerprint:  opts.CertFingerprint,
+		Fingerprint:  fingerprint,
 		Obfs:         opts.Obfs,
 		ObfsPassword: opts.ObfsPassword,
 		UpMbps:       opts.UpMbps,

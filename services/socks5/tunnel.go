@@ -18,6 +18,7 @@ import (
 
 const (
 	defaultUDPIdleTimeout       = 60 * time.Second
+	udpWriteTimeout             = 5 * time.Second
 	udpReadBufferSize           = 64 * 1024
 	defaultUDPPendingPerSession = 32
 	defaultMaxUDPPendingDials   = 64
@@ -144,42 +145,49 @@ func (t *gatewayTunnel) Close() {
 	}
 }
 
+func (t *gatewayTunnel) resolveAccountIdentity(account Account) (routingIdentity, error) {
+	if !account.Enabled {
+		return routingIdentity{}, errors.New("gateway account is disabled")
+	}
+	profile, _, found := t.server.profiles.resolve(account.ProfileID)
+	if !found {
+		return routingIdentity{}, errors.New("gateway account routing profile is unavailable")
+	}
+	return routingIdentity{
+		RawUsername: account.Username,
+		ProfileID:   profile.ID,
+		ProfileName: profile.Name,
+		AccountKey:  "id:" + account.ID,
+		Account:     account.EffectiveDisplayName(),
+		Extended:    true,
+	}, nil
+}
+
 func (t *gatewayTunnel) resolveIdentity(inUser string) (routingIdentity, error) {
 	inUser = strings.TrimSpace(inUser)
 	if inUser != "" && t.server.accounts != nil {
+		// Isolate identity lookup namespace by inbound protocol so a username equal to
+		// another account's UUID (or ID) can never hijack routing or attribution.
+		proto := strings.ToLower(strings.TrimSpace(t.spec.Protocol))
+		if proto == ProtocolTUIC {
+			account, ok := t.server.accounts.byUUID(inUser)
+			if !ok {
+				return routingIdentity{}, errors.New("gateway TUIC account was not found")
+			}
+			return t.resolveAccountIdentity(account)
+		}
+		if IsMihomoInboundProtocol(proto) {
+			account, ok := t.server.accounts.byID(inUser)
+			if !ok {
+				return routingIdentity{}, errors.New("gateway account was not found")
+			}
+			return t.resolveAccountIdentity(account)
+		}
 		if account, ok := t.server.accounts.byID(inUser); ok {
-			if !account.Enabled {
-				return routingIdentity{}, errors.New("gateway account is disabled")
-			}
-			profile, _, found := t.server.profiles.resolve(account.ProfileID)
-			if !found {
-				return routingIdentity{}, errors.New("gateway account routing profile is unavailable")
-			}
-			return routingIdentity{
-				RawUsername: account.Username,
-				ProfileID:   profile.ID,
-				ProfileName: profile.Name,
-				AccountKey:  "id:" + account.ID,
-				Account:     account.EffectiveDisplayName(),
-				Extended:    true,
-			}, nil
+			return t.resolveAccountIdentity(account)
 		}
 		if account, ok := t.server.accounts.byUsername(inUser); ok {
-			if !account.Enabled {
-				return routingIdentity{}, errors.New("gateway account is disabled")
-			}
-			profile, _, found := t.server.profiles.resolve(account.ProfileID)
-			if !found {
-				return routingIdentity{}, errors.New("gateway account routing profile is unavailable")
-			}
-			return routingIdentity{
-				RawUsername: account.Username,
-				ProfileID:   profile.ID,
-				ProfileName: profile.Name,
-				AccountKey:  "id:" + account.ID,
-				Account:     account.EffectiveDisplayName(),
-				Extended:    true,
-			}, nil
+			return t.resolveAccountIdentity(account)
 		}
 	}
 	identity := defaultRoutingIdentity()
@@ -279,8 +287,14 @@ func (t *gatewayTunnel) HandleUDPPacket(packet constant.UDPPacket, metadata *con
 		packet.Drop()
 		return
 	}
+	host, port, err := metadataTargetHostPort(metadata)
+	if err != nil {
+		packet.Drop()
+		return
+	}
 	inUser := strings.TrimSpace(metadata.InUser)
-	key := localAddr.String() + "|" + inUser
+	targetKey := net.JoinHostPort(strings.ToLower(host), strconv.Itoa(int(port)))
+	key := localAddr.String() + "|" + inUser + "|" + targetKey
 
 	t.udpMu.Lock()
 	if t.udpClosed {
@@ -322,7 +336,7 @@ func (t *gatewayTunnel) HandleUDPPacket(packet constant.UDPPacket, metadata *con
 func (t *gatewayTunnel) runUDPSession(key string, entry *udpSessionEntry, firstPacket constant.UDPPacket, firstMetadata *constant.Metadata) {
 	defer close(entry.done)
 
-	pc, connCtx, session, baseCleanup, err := t.openUDPSession(key, entry, firstPacket, firstMetadata)
+	pc, connCtx, session, nodeRelease, err := t.openUDPSession(firstPacket, firstMetadata)
 
 	t.udpMu.Lock()
 	if t.udpPendingDials > 0 {
@@ -338,33 +352,57 @@ func (t *gatewayTunnel) runUDPSession(key string, entry *udpSessionEntry, firstP
 		return
 	}
 
-	var cleanupOnce sync.Once
-	cleanup := func() {
-		cleanupOnce.Do(func() {
+	var stopOnce sync.Once
+	stopIO := func() {
+		stopOnce.Do(func() {
 			t.removeUDPEntry(key, entry)
 			entry.closeAndDrain()
-			if baseCleanup != nil {
-				baseCleanup()
-			}
+			_ = pc.Close()
+			session.close()
 		})
 	}
 	entry.mu.Lock()
-	entry.cleanup = cleanup
+	entry.cleanup = stopIO
 	alreadyClosed := entry.closed
 	entry.mu.Unlock()
 	close(entry.ready)
 
-	if alreadyClosed {
+	finalize := func() {
+		stopIO()
+		if nodeRelease != nil {
+			nodeRelease()
+		}
+		t.server.registry.remove(session.ID)
+		t.server.finishConnection()
+	}
+
+	if alreadyClosed || connCtx.Err() != nil {
 		firstPacket.Drop()
-		cleanup()
+		finalize()
 		return
 	}
 
+	// Start cancellation watcher BEFORE the first WriteTo so admin close or shutdown
+	// immediately closes pc and unblocks even a stalled first packet write.
+	watchDone := make(chan struct{})
+	go func() {
+		select {
+		case <-connCtx.Done():
+			stopIO()
+		case <-watchDone:
+		}
+	}()
+
 	writeBack := nat.NewWriteBackProxy(firstPacket)
+	var respWg sync.WaitGroup
+	respWg.Add(1)
+	go func() {
+		defer respWg.Done()
+		t.pumpUDPResponses(connCtx, pc, writeBack, session, stopIO)
+	}()
+
 	t.writeUDPPacket(pc, session, firstPacket, firstMetadata)
 	firstPacket.Drop()
-
-	go t.pumpUDPResponses(connCtx, pc, writeBack, session, cleanup)
 
 	for item := range entry.sendCh {
 		if connCtx.Err() != nil {
@@ -378,9 +416,16 @@ func (t *gatewayTunnel) runUDPSession(key string, entry *udpSessionEntry, firstP
 			item.packet.Drop()
 		}
 	}
+
+	// Wake up pumpUDPResponses if the send loop terminated first, then wait for
+	// both I/O loops to finish updating byte counters before removing the session.
+	stopIO()
+	respWg.Wait()
+	close(watchDone)
+	finalize()
 }
 
-func (t *gatewayTunnel) openUDPSession(key string, entry *udpSessionEntry, packet constant.UDPPacket, metadata *constant.Metadata) (constant.PacketConn, context.Context, *connectionInfo, func(), error) {
+func (t *gatewayTunnel) openUDPSession(packet constant.UDPPacket, metadata *constant.Metadata) (constant.PacketConn, context.Context, *connectionInfo, func(), error) {
 	s := t.server
 	if !s.beginConnection() {
 		return nil, nil, nil, nil, errors.New("server is closing")
@@ -419,20 +464,7 @@ func (t *gatewayTunnel) openUDPSession(key string, entry *udpSessionEntry, packe
 	}
 
 	s.registry.recordSuccess()
-	var once sync.Once
-	cleanup := func() {
-		once.Do(func() {
-			t.removeUDPEntry(key, entry)
-			_ = pc.Close()
-			if nodeRelease != nil {
-				nodeRelease()
-			}
-			session.close()
-			s.registry.remove(session.ID)
-			s.finishConnection()
-		})
-	}
-	return pc, connCtx, session, cleanup, nil
+	return pc, connCtx, session, nodeRelease, nil
 }
 
 func (t *gatewayTunnel) writeUDPPacket(pc constant.PacketConn, session *connectionInfo, packet constant.UDPPacket, metadata *constant.Metadata) {
@@ -440,6 +472,7 @@ func (t *gatewayTunnel) writeUDPPacket(pc constant.PacketConn, session *connecti
 	if targetAddr == nil {
 		return
 	}
+	_ = pc.SetWriteDeadline(time.Now().Add(udpWriteTimeout))
 	n, err := pc.WriteTo(packet.Data(), targetAddr)
 	if err == nil && n > 0 && session != nil {
 		session.UploadBytes.Add(int64(n))
@@ -447,19 +480,8 @@ func (t *gatewayTunnel) writeUDPPacket(pc constant.PacketConn, session *connecti
 	}
 }
 
-func (t *gatewayTunnel) pumpUDPResponses(connCtx context.Context, pc constant.PacketConn, wb constant.WriteBackProxy, session *connectionInfo, cleanup func()) {
-	watchDone := make(chan struct{})
-	go func() {
-		select {
-		case <-connCtx.Done():
-			cleanup()
-		case <-watchDone:
-		}
-	}()
-	defer func() {
-		close(watchDone)
-		cleanup()
-	}()
+func (t *gatewayTunnel) pumpUDPResponses(connCtx context.Context, pc constant.PacketConn, wb constant.WriteBackProxy, session *connectionInfo, stopIO func()) {
+	defer stopIO()
 
 	idleTimeout := defaultUDPIdleTimeout
 	if t.server.cfg.IdleTimeoutSeconds > 0 {

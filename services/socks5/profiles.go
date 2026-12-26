@@ -162,6 +162,11 @@ func normalizeRoutingProfile(base Config, profile RoutingProfile) (RoutingProfil
 	if profile.Name == "" || len(profile.Name) > 64 {
 		return profile, errors.New("SOCKS5 routing profile name must contain 1-64 bytes")
 	}
+	for _, nodeID := range profile.CandidateNodeIDs {
+		if nodeID <= 0 {
+			return profile, errors.New("SOCKS5 routing profile candidateNodeIds must contain only positive node IDs")
+		}
+	}
 	if profile.Selection == "" {
 		profile.Selection = "smart"
 	}
@@ -346,6 +351,10 @@ func UpdateRoutingProfile(base Config, id string, input RoutingProfile) (Routing
 	if input.StickySessionMode == "" {
 		input.StickySessionMode = profiles[index].StickySessionMode
 	}
+	// Preserve CandidateNodeIDs when omitted (nil); an explicit empty slice ([]int{}) clears it.
+	if input.CandidateNodeIDs == nil {
+		input.CandidateNodeIDs = append([]int(nil), profiles[index].CandidateNodeIDs...)
+	}
 	input.ID = id
 	normalized, err := normalizeRoutingProfile(base, input)
 	if err != nil {
@@ -472,52 +481,32 @@ func (s *Server) candidateNodesForProfile(id string) (RoutingProfile, []models.N
 	if err != nil {
 		return profile, nil, err
 	}
+	nodes = filterSelfLoopNodesWithDialer(nodes, cfg.SelfLoopEndpoints, cfg.RespectNodeDialer)
 	return profile, nodes, nil
 }
 
 func (s *routingProfileStore) monitoringCandidates() []models.Node {
 	profiles := s.enabled()
-	filters := make([]candidateFilter, 0, len(profiles))
-	fixed := make(map[int]models.Node)
-	unrestricted := false
+	seen := make(map[string]struct{})
+	candidates := make([]models.Node, 0)
 	for _, profile := range profiles {
 		_, cfg, ok := s.resolve(profile.ID)
 		if !ok {
 			continue
 		}
-		pool, err := newCandidatePool(cfg)
+		profileNodes, err := listCandidateNodesFunc(cfg)
 		if err != nil {
 			continue
 		}
-		if pool.fixed != nil {
-			fixed[pool.fixed.ID] = *pool.fixed
-		}
-		if pool.filter != nil {
-			filters = append(filters, *pool.filter)
-			unrestricted = unrestricted || pool.filter.unrestricted()
-		}
-	}
-
-	capacity := len(fixed)
-	if unrestricted {
-		capacity = models.CachedNodeCount()
-	}
-	candidates := make([]models.Node, 0, capacity)
-	for _, node := range fixed {
-		candidates = append(candidates, node)
-	}
-	if len(filters) != 0 {
-		models.VisitCachedNodes(func(node models.Node) {
-			if _, exists := fixed[node.ID]; exists {
-				return
+		profileNodes = filterSelfLoopNodesWithDialer(profileNodes, cfg.SelfLoopEndpoints, cfg.RespectNodeDialer)
+		for _, node := range profileNodes {
+			key := adapterKey(node)
+			if _, exists := seen[key]; exists {
+				continue
 			}
-			for _, filter := range filters {
-				if filter.matches(node) {
-					candidates = append(candidates, node)
-					break
-				}
-			}
-		})
+			seen[key] = struct{}{}
+			candidates = append(candidates, node)
+		}
 	}
 	return candidates
 }
@@ -535,6 +524,7 @@ func (s *Server) allProfileProbeTargets() (directNodes, dialerNodes []models.Nod
 		if err != nil {
 			continue
 		}
+		profileNodes = filterSelfLoopNodesWithDialer(profileNodes, cfg.SelfLoopEndpoints, resolvedProfile.RespectNodeDialer)
 		for _, node := range profileNodes {
 			key := adapterKey(node)
 			if resolvedProfile.RespectNodeDialer {

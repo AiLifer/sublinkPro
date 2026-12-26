@@ -25,6 +25,7 @@ import Select from '@mui/material/Select';
 import Stack from '@mui/material/Stack';
 import Switch from '@mui/material/Switch';
 import TextField from '@mui/material/TextField';
+import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import AutoFixHighOutlined from '@mui/icons-material/AutoFixHighOutlined';
 import ContentCopy from '@mui/icons-material/ContentCopy';
@@ -41,19 +42,24 @@ import {
   updateSocks5Listener
 } from 'api/proxyGateway';
 import { copyText } from 'utils/clipboard';
-import { isEncryptedProtocol } from '../gatewaySettings';
+import {
+  ALL_GATEWAY_PROTOCOLS,
+  ENCRYPTED_PROTOCOL_LIST,
+  GATEWAY_PROTOCOL_META,
+  LOCAL_PROTOCOL_LIST,
+  getDefaultWsPath,
+  getListenerTransports,
+  getListenerUdpCapability,
+  getUdpChipColor,
+  isEncryptedProtocol
+} from '../gatewaySettings';
 
-const ALL_PROTOCOLS = ['vless', 'shadowsocks', 'hysteria2', 'mixed', 'socks5', 'http'];
-const DEFAULT_PORT_BY_PROTOCOL = {
-  vless: 1443,
-  shadowsocks: 8388,
-  hysteria2: 8443,
-  mixed: 7890,
-  socks5: 1080,
-  http: 8080
-};
 const SS_CIPHERS = ['2022-blake3-aes-128-gcm', '2022-blake3-aes-256-gcm', 'aes-256-gcm', 'aes-128-gcm', 'chacha20-ietf-poly1305'];
 const REALITY_DEST_PRESETS = ['www.microsoft.com:443', 'www.apple.com:443', 'aws.amazon.com:443', 'www.cloudflare.com:443'];
+const TLS_BACKED_PROTOCOLS = new Set(['hysteria2', 'vless_ws', 'trojan', 'vmess', 'tuic', 'anytls']);
+const CF_HTTPS_PORTS = new Set([443, 2053, 2083, 2087, 2096, 8443]);
+const CF_HTTP_PORTS = new Set([80, 8080, 8880, 2052, 2082, 2086, 2095]);
+const DEFAULT_WS_EARLY_DATA_HEADER = 'Sec-WebSocket-Protocol';
 
 const emptyProtocolOptions = {
   realityDest: 'www.microsoft.com:443',
@@ -73,6 +79,7 @@ const emptyProtocolOptions = {
   tlsPrivateKey: '',
   tlsSni: 'bing.com',
   certFingerprint: '',
+  disableCertPin: false,
   allowInsecure: true,
   obfs: '',
   obfsPassword: '',
@@ -81,6 +88,15 @@ const emptyProtocolOptions = {
   upMbps: 0,
   downMbps: 0,
   masquerade: '',
+  transport: 'tcp',
+  wsPath: '/ws',
+  wsHost: '',
+  wsMaxEarlyData: 2048,
+  wsEarlyDataHeader: DEFAULT_WS_EARLY_DATA_HEADER,
+  congestionControl: 'bbr',
+  udpRelayMode: 'native',
+  alpnText: 'h3',
+  paddingScheme: '',
   hasTlsKey: false
 };
 
@@ -117,13 +133,81 @@ function isValidSS2022KeyForCipher(cipher, rawKey) {
   }
 }
 
+function defaultProtocolOptionsFor(protocol) {
+  switch (protocol) {
+    case 'vmess':
+      return {
+        tlsMode: 'none',
+        tlsSni: '',
+        allowInsecure: false,
+        transport: 'ws',
+        wsPath: getDefaultWsPath('vmess'),
+        wsHost: '',
+        wsMaxEarlyData: 2048,
+        wsEarlyDataHeader: DEFAULT_WS_EARLY_DATA_HEADER
+      };
+    case 'trojan':
+      return {
+        tlsMode: 'self_signed',
+        tlsSni: 'bing.com',
+        allowInsecure: true,
+        transport: 'tcp',
+        wsPath: getDefaultWsPath('trojan'),
+        wsHost: '',
+        wsMaxEarlyData: 2048,
+        wsEarlyDataHeader: DEFAULT_WS_EARLY_DATA_HEADER
+      };
+    case 'vless_ws':
+      return {
+        tlsMode: 'self_signed',
+        tlsSni: 'bing.com',
+        allowInsecure: true,
+        transport: 'ws',
+        wsPath: getDefaultWsPath('vless_ws'),
+        wsHost: '',
+        wsMaxEarlyData: 2048,
+        wsEarlyDataHeader: DEFAULT_WS_EARLY_DATA_HEADER,
+        vlessFlow: 'xtls-rprx-vision',
+        realityFingerprint: 'chrome'
+      };
+    case 'tuic':
+      return {
+        tlsMode: 'self_signed',
+        tlsSni: 'bing.com',
+        allowInsecure: true,
+        congestionControl: 'bbr',
+        udpRelayMode: 'native',
+        alpnText: 'h3'
+      };
+    case 'anytls':
+      return { tlsMode: 'self_signed', tlsSni: 'bing.com', allowInsecure: true, paddingScheme: '' };
+    case 'hysteria2':
+      return { tlsMode: 'self_signed', tlsSni: 'bing.com', allowInsecure: true };
+    default:
+      return {};
+  }
+}
+
 function listenerForm(listener) {
-  if (!listener) return { ...emptyListener, protocolOptions: { ...emptyProtocolOptions, initialTlsMode: '' } };
+  if (!listener) {
+    return { ...emptyListener, initialProtocol: '', protocolOptions: { ...emptyProtocolOptions, initialTlsMode: '' } };
+  }
   const opts = listener.protocolOptions || {};
+  const proto = listener.protocol || 'socks5';
+  const protoDefaults = defaultProtocolOptionsFor(proto);
+  const rawTlsMode = opts.tlsMode || protoDefaults.tlsMode || 'self_signed';
+  const resolvedTlsMode = proto === 'vmess' && rawTlsMode === 'self_signed' ? 'none' : rawTlsMode;
+  let resolvedTlsSni = '';
+  if (resolvedTlsMode !== 'none') {
+    resolvedTlsSni = opts.tlsSni ?? (resolvedTlsMode === 'self_signed' ? 'bing.com' : '');
+  }
+  const resolvedAllowInsecure =
+    proto === 'tuic' && resolvedTlsMode === 'self_signed' ? true : (opts.allowInsecure ?? resolvedTlsMode === 'self_signed');
   return {
     ...emptyListener,
     ...listener,
-    protocol: listener.protocol || 'socks5',
+    initialProtocol: proto,
+    protocol: proto,
     publicHost: listener.publicHost || '',
     publicPort: listener.publicPort ? String(listener.publicPort) : '',
     nodeNamePrefix: listener.nodeNamePrefix || '',
@@ -131,10 +215,14 @@ function listenerForm(listener) {
     requireAuthMode: listener.requireAuth === true ? 'required' : listener.requireAuth === false ? 'disabled' : 'inherit',
     protocolOptions: {
       ...emptyProtocolOptions,
+      ...protoDefaults,
       ...opts,
-      initialTlsMode: opts.tlsMode || 'self_signed',
+      tlsMode: resolvedTlsMode,
+      initialTlsMode: resolvedTlsMode,
+      tlsSni: resolvedTlsSni,
       realityServerNamesText: Array.isArray(opts.realityServerNames) ? opts.realityServerNames.join(', ') : '',
       realityShortIdsText: Array.isArray(opts.realityShortIds) ? opts.realityShortIds.join(', ') : '',
+      alpnText: Array.isArray(opts.alpn) && opts.alpn.length > 0 ? opts.alpn.join(', ') : protoDefaults.alpnText || 'h3',
       realityPrivateKey: '',
       serverPassword: '',
       tlsCertificate: '',
@@ -142,7 +230,10 @@ function listenerForm(listener) {
       obfsPassword: '',
       clearObfsPassword: false,
       udpEnabled: opts.udpEnabled !== false,
-      allowInsecure: opts.allowInsecure ?? (opts.tlsMode || 'self_signed') === 'self_signed',
+      disableCertPin: Boolean(opts.disableCertPin),
+      allowInsecure: resolvedAllowInsecure,
+      wsMaxEarlyData: opts.wsMaxEarlyData ?? 0,
+      wsEarlyDataHeader: opts.wsEarlyDataHeader || DEFAULT_WS_EARLY_DATA_HEADER,
       upMbps: opts.upMbps || 0,
       downMbps: opts.downMbps || 0
     }
@@ -256,22 +347,32 @@ export default function Socks5Listeners({ showMessage, onChanged, statusListener
       if (nextProtocol === previous.protocol) return previous;
       const encrypted = isEncryptedProtocol(nextProtocol);
       const nextListen = !editingID ? (encrypted ? '0.0.0.0' : '127.0.0.1') : previous.listenAddress;
-      const nextPort = !editingID ? DEFAULT_PORT_BY_PROTOCOL[nextProtocol] || previous.port : previous.port;
+      const nextPort = !editingID ? GATEWAY_PROTOCOL_META[nextProtocol]?.defaultPort || previous.port : previous.port;
       return {
         ...previous,
         protocol: nextProtocol,
         listenAddress: nextListen,
-        port: nextPort
+        port: nextPort,
+        protocolOptions: {
+          ...previous.protocolOptions,
+          ...defaultProtocolOptionsFor(nextProtocol),
+          tlsCertificate: '',
+          tlsPrivateKey: '',
+          certFingerprint: ''
+        }
       };
     });
   };
 
   const handleKeygen = async (type) => {
     const session = dialogSessionRef.current;
+    const requestedProtocol = form.protocol;
     const requestedCipher = form.protocolOptions.cipher;
+    const requestedTlsMode = form.protocolOptions.tlsMode || 'self_signed';
+    const requestedSni = (form.protocolOptions.tlsSni || '').trim() || 'bing.com';
     setGenerating(type);
     try {
-      const payload = type === 'self_signed_cert' ? { type, sni: form.protocolOptions.tlsSni || 'bing.com' } : { type };
+      const payload = type === 'self_signed_cert' ? { type, sni: requestedSni } : { type };
       const response = await generateGatewayKey(payload);
       if (dialogSessionRef.current !== session) return;
       const data = response.data || {};
@@ -305,11 +406,22 @@ export default function Socks5Listeners({ showMessage, onChanged, statusListener
       } else if (type === 'password') {
         updateOpts({ obfsPassword: data.password || '', hasObfsPassword: true, clearObfsPassword: false });
       } else if (type === 'self_signed_cert') {
-        updateOpts({
-          tlsCertificate: data.certificate || '',
-          tlsPrivateKey: data.privateKey || '',
-          certFingerprint: data.certFingerprint || '',
-          hasTlsKey: true
+        setForm((previous) => {
+          const currentTlsMode = previous.protocolOptions.tlsMode || 'self_signed';
+          const currentSni = (previous.protocolOptions.tlsSni || '').trim() || 'bing.com';
+          if (previous.protocol !== requestedProtocol || currentTlsMode !== requestedTlsMode || currentSni !== requestedSni) {
+            return previous;
+          }
+          return {
+            ...previous,
+            protocolOptions: {
+              ...previous.protocolOptions,
+              tlsCertificate: data.certificate || '',
+              tlsPrivateKey: data.privateKey || '',
+              certFingerprint: data.certFingerprint || '',
+              hasTlsKey: true
+            }
+          };
         });
       }
     } catch (error) {
@@ -325,6 +437,35 @@ export default function Socks5Listeners({ showMessage, onChanged, statusListener
 
   const buildProtocolOptionsPayload = () => {
     const opts = form.protocolOptions;
+    const baseTls = (defaultMode = 'self_signed') => {
+      const mode = opts.tlsMode || defaultMode;
+      let allowInsecure = Boolean(opts.allowInsecure);
+      if (mode === 'none') {
+        allowInsecure = false;
+      } else if (form.protocol === 'tuic' && mode === 'self_signed') {
+        allowInsecure = true;
+      }
+      return {
+        tlsMode: mode,
+        tlsCertificate: mode === 'none' ? '' : opts.tlsCertificate.trim(),
+        tlsPrivateKey: mode === 'none' ? '' : opts.tlsPrivateKey.trim(),
+        tlsSni: mode === 'none' ? '' : opts.tlsSni.trim(),
+        disableCertPin: mode === 'self_signed' ? Boolean(opts.disableCertPin) : false,
+        allowInsecure
+      };
+    };
+    const buildWsPayload = (protocol, active) => {
+      if (!active) {
+        return { wsPath: '', wsHost: '', wsMaxEarlyData: 0, wsEarlyDataHeader: '' };
+      }
+      const maxED = Number(opts.wsMaxEarlyData) || 0;
+      return {
+        wsPath: opts.wsPath.trim() || getDefaultWsPath(protocol),
+        wsHost: opts.wsHost.trim(),
+        wsMaxEarlyData: maxED,
+        wsEarlyDataHeader: maxED > 0 ? opts.wsEarlyDataHeader.trim() || DEFAULT_WS_EARLY_DATA_HEADER : ''
+      };
+    };
     if (form.protocol === 'vless') {
       return {
         realityDest: opts.realityDest.trim(),
@@ -333,6 +474,16 @@ export default function Socks5Listeners({ showMessage, onChanged, statusListener
         realityShortIds: splitCsv(opts.realityShortIdsText),
         realityFingerprint: opts.realityFingerprint || 'chrome',
         vlessFlow: opts.vlessFlow || 'xtls-rprx-vision'
+      };
+    }
+    if (form.protocol === 'vless_ws') {
+      const transport = opts.transport || 'ws';
+      return {
+        ...baseTls('self_signed'),
+        transport,
+        ...buildWsPayload('vless_ws', transport === 'ws'),
+        vlessFlow: transport === 'tcp' ? opts.vlessFlow || 'xtls-rprx-vision' : '',
+        realityFingerprint: opts.realityFingerprint || 'chrome'
       };
     }
     if (form.protocol === 'shadowsocks') {
@@ -344,17 +495,43 @@ export default function Socks5Listeners({ showMessage, onChanged, statusListener
     }
     if (form.protocol === 'hysteria2') {
       return {
-        tlsMode: opts.tlsMode || 'self_signed',
-        tlsCertificate: opts.tlsCertificate.trim(),
-        tlsPrivateKey: opts.tlsPrivateKey.trim(),
-        tlsSni: opts.tlsSni.trim(),
-        allowInsecure: Boolean(opts.allowInsecure),
+        ...baseTls('self_signed'),
         obfs: opts.obfs || '',
         obfsPassword: opts.obfsPassword.trim(),
         clearObfsPassword: Boolean(opts.clearObfsPassword),
         upMbps: Number(opts.upMbps) || 0,
         downMbps: Number(opts.downMbps) || 0,
         masquerade: opts.masquerade.trim()
+      };
+    }
+    if (form.protocol === 'trojan') {
+      const transport = opts.transport || 'tcp';
+      return {
+        ...baseTls('self_signed'),
+        transport,
+        ...buildWsPayload('trojan', transport === 'ws')
+      };
+    }
+    if (form.protocol === 'vmess') {
+      const transport = opts.transport || 'ws';
+      return {
+        ...baseTls('none'),
+        transport,
+        ...buildWsPayload('vmess', transport === 'ws')
+      };
+    }
+    if (form.protocol === 'tuic') {
+      return {
+        ...baseTls('self_signed'),
+        congestionControl: opts.congestionControl || 'bbr',
+        udpRelayMode: opts.udpRelayMode || 'native',
+        alpn: splitCsv(opts.alpnText)
+      };
+    }
+    if (form.protocol === 'anytls') {
+      return {
+        ...baseTls('self_signed'),
+        paddingScheme: opts.paddingScheme.trim()
       };
     }
     return {};
@@ -428,36 +605,289 @@ export default function Socks5Listeners({ showMessage, onChanged, statusListener
   };
 
   const encrypted = isEncryptedProtocol(form.protocol);
-  const idValid = /^[a-z0-9][a-z0-9_-]{0,31}$/.test(form.id.trim().toLowerCase());
+  const normalizedId = form.id.trim().toLowerCase();
+  const idValid = /^[a-z0-9][a-z0-9_-]{0,31}$/.test(normalizedId);
+  const idDuplicate = Boolean(normalizedId) && listeners.some((item) => item.id === normalizedId && item.id !== editingID);
+  const idRenamed = Boolean(editingID) && Boolean(normalizedId) && normalizedId !== editingID;
   const portNum = Number(form.port);
   const publicPortNum = form.publicPort ? Number(form.publicPort) : 0;
   const ss2022KeyInvalid =
     form.protocol === 'shadowsocks' && !isValidSS2022KeyForCipher(form.protocolOptions.cipher, form.protocolOptions.serverPassword);
-  const hy2CustomPemMissing =
-    form.protocol === 'hysteria2' &&
+  const customPemMissing =
+    TLS_BACKED_PROTOCOLS.has(form.protocol) &&
     form.protocolOptions.tlsMode === 'custom_pem' &&
-    (!editingID || form.protocolOptions.initialTlsMode !== 'custom_pem') &&
+    (!editingID || form.initialProtocol !== form.protocol || form.protocolOptions.initialTlsMode !== 'custom_pem') &&
     (!form.protocolOptions.tlsCertificate.trim() || !form.protocolOptions.tlsPrivateKey.trim());
+  const wsActive =
+    (form.protocol === 'vless_ws' && (form.protocolOptions.transport || 'ws') === 'ws') ||
+    (form.protocol === 'trojan' && form.protocolOptions.transport === 'ws') ||
+    (form.protocol === 'vmess' && (form.protocolOptions.transport || 'ws') === 'ws');
+  const wsEarlyDataNum = form.protocolOptions.wsMaxEarlyData === '' ? 0 : Number(form.protocolOptions.wsMaxEarlyData);
+  const wsEarlyDataInvalid = wsActive && (!Number.isInteger(wsEarlyDataNum) || wsEarlyDataNum < 0 || wsEarlyDataNum > 65535);
   const invalid =
-    (!editingID && !idValid) ||
+    !idValid ||
+    idDuplicate ||
     !form.listenAddress.trim() ||
     !Number.isInteger(portNum) ||
     portNum < 1 ||
     portNum > 65535 ||
     (form.publicPort !== '' && (!Number.isInteger(publicPortNum) || publicPortNum < 1 || publicPortNum > 65535)) ||
     !form.defaultProfileId ||
-    !ALL_PROTOCOLS.includes(form.protocol) ||
+    !ALL_GATEWAY_PROTOCOLS.includes(form.protocol) ||
     ss2022KeyInvalid ||
-    hy2CustomPemMissing;
+    customPemMissing ||
+    wsEarlyDataInvalid;
 
-  const previewTransports =
-    form.protocol === 'hysteria2' ? ['udp'] : form.protocol === 'shadowsocks' && form.protocolOptions.udpEnabled ? ['tcp', 'udp'] : ['tcp'];
+  const previewTransports = getListenerTransports(form.protocol, form.protocolOptions);
+  const previewUdp = getListenerUdpCapability(form.protocol, form.protocolOptions);
   const previewHostPort = publicPortNum > 0 ? publicPortNum : portNum || 1443;
   const previewDockerEntries = previewTransports.map((tr) => `${previewHostPort}:${portNum || 1443}/${tr}`);
   const previewAccountCount =
     form.allowedAccountIds.length > 0
       ? enabledAccounts.filter((item) => form.allowedAccountIds.includes(item.id)).length
       : enabledAccounts.length;
+
+  const renderWebSocketFields = (protocol) => {
+    const defaultPath = getDefaultWsPath(protocol);
+    const maxEarlyData = form.protocolOptions.wsMaxEarlyData ?? 0;
+    const earlyDataActive = Number(maxEarlyData) > 0;
+    const tlsEnabled = protocol !== 'vmess' || (form.protocolOptions.tlsMode || 'none') !== 'none';
+    const cfPorts = tlsEnabled ? CF_HTTPS_PORTS : CF_HTTP_PORTS;
+    const cfPortSupported = cfPorts.has(previewHostPort);
+    const cfPortListText = tlsEnabled ? '443, 2053, 2083, 2087, 2096, 8443' : '80, 8080, 8880, 2052, 2082, 2086, 2095';
+    return (
+      <Stack spacing={1.75}>
+        <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)' } }}>
+          <TextField
+            label={t('settings.socks5.listeners.ws.path')}
+            value={form.protocolOptions.wsPath}
+            onChange={(e) => updateOpts({ wsPath: e.target.value })}
+            placeholder={defaultPath}
+            helperText={t('settings.socks5.listeners.ws.pathHelper')}
+            slotProps={{ input: { sx: { fontFamily: 'monospace' } } }}
+          />
+          <TextField
+            label={t('settings.socks5.listeners.ws.host')}
+            value={form.protocolOptions.wsHost}
+            onChange={(e) => updateOpts({ wsHost: e.target.value })}
+            placeholder={form.protocolOptions.tlsSni || globalPublicHost || 'cdn.example.com'}
+            helperText={t('settings.socks5.listeners.ws.hostHelper')}
+          />
+        </Box>
+
+        <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)' }, alignItems: 'start' }}>
+          <Stack spacing={0.75}>
+            <TextField
+              type="number"
+              label={t('settings.socks5.listeners.ws.maxEarlyData')}
+              value={maxEarlyData}
+              error={wsEarlyDataInvalid}
+              onChange={(e) => {
+                const raw = e.target.value;
+                updateOpts({
+                  wsMaxEarlyData: raw === '' ? '' : Number(raw),
+                  wsEarlyDataHeader: form.protocolOptions.wsEarlyDataHeader || DEFAULT_WS_EARLY_DATA_HEADER
+                });
+              }}
+              helperText={t('settings.socks5.listeners.ws.maxEarlyDataHelper')}
+              slotProps={{ htmlInput: { min: 0, max: 65535 } }}
+            />
+            <Stack direction="row" spacing={0.75} alignItems="center" useFlexGap flexWrap="wrap">
+              <Chip
+                size="small"
+                clickable
+                variant={Number(maxEarlyData) === 2048 ? 'filled' : 'outlined'}
+                color={Number(maxEarlyData) === 2048 ? 'primary' : 'default'}
+                label={t('settings.socks5.listeners.ws.earlyDataPresetCf')}
+                onClick={() => updateOpts({ wsMaxEarlyData: 2048, wsEarlyDataHeader: DEFAULT_WS_EARLY_DATA_HEADER })}
+              />
+              <Chip
+                size="small"
+                clickable
+                variant={Number(maxEarlyData) === 0 ? 'filled' : 'outlined'}
+                color={Number(maxEarlyData) === 0 ? 'primary' : 'default'}
+                label={t('settings.socks5.listeners.ws.earlyDataPresetOff')}
+                onClick={() => updateOpts({ wsMaxEarlyData: 0 })}
+              />
+            </Stack>
+          </Stack>
+          {earlyDataActive && protocol !== 'vmess' && (
+            <TextField
+              label={t('settings.socks5.listeners.ws.earlyDataHeader')}
+              value={form.protocolOptions.wsEarlyDataHeader || DEFAULT_WS_EARLY_DATA_HEADER}
+              onChange={(e) => updateOpts({ wsEarlyDataHeader: e.target.value })}
+              placeholder={DEFAULT_WS_EARLY_DATA_HEADER}
+              helperText={t('settings.socks5.listeners.ws.earlyDataHeaderHelper')}
+              slotProps={{ input: { sx: { fontFamily: 'monospace' } } }}
+            />
+          )}
+        </Box>
+
+        <Alert severity="info">
+          <Stack spacing={0.5}>
+            <Typography variant="caption">
+              {cfPortSupported
+                ? t('settings.socks5.listeners.ws.cfPortReady', { port: previewHostPort })
+                : t('settings.socks5.listeners.ws.cfPortHint', { port: previewHostPort, ports: cfPortListText })}
+            </Typography>
+            <Typography variant="caption">{t('settings.socks5.listeners.ws.clientCompatHint')}</Typography>
+          </Stack>
+        </Alert>
+      </Stack>
+    );
+  };
+
+  const renderTlsFields = ({ allowNone = false, allowSelfSigned = true } = {}) => {
+    const defaultMode = allowNone ? 'none' : 'self_signed';
+    const rawTlsMode = form.protocolOptions.tlsMode || defaultMode;
+    const tlsMode = !allowSelfSigned && rawTlsMode === 'self_signed' ? defaultMode : rawTlsMode;
+    const lockAllowInsecure = form.protocol === 'tuic' && tlsMode === 'self_signed';
+    const handleTlsModeChange = (nextMode) => {
+      let nextSni = form.protocolOptions.tlsSni;
+      if (nextMode === 'none') {
+        nextSni = '';
+      } else if (nextMode === 'self_signed') {
+        nextSni = nextSni || 'bing.com';
+      } else if (nextSni === 'bing.com') {
+        nextSni = '';
+      }
+      updateOpts({
+        tlsMode: nextMode,
+        tlsCertificate: '',
+        tlsPrivateKey: '',
+        certFingerprint: '',
+        tlsSni: nextSni,
+        disableCertPin: nextMode === 'self_signed' ? Boolean(form.protocolOptions.disableCertPin) : false,
+        allowInsecure: nextMode === 'self_signed'
+      });
+    };
+    const handleTlsSniChange = (nextSni) => {
+      const patch = { tlsSni: nextSni };
+      if (tlsMode === 'self_signed') {
+        patch.tlsCertificate = '';
+        patch.tlsPrivateKey = '';
+        patch.certFingerprint = '';
+      }
+      updateOpts(patch);
+    };
+    return (
+      <>
+        <Stack direction="row" spacing={1} alignItems="center" justifyContent="space-between" useFlexGap flexWrap="wrap">
+          <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>
+            {t('settings.socks5.listeners.tlsSectionTitle')}
+          </Typography>
+          {tlsMode === 'self_signed' && (
+            <Button
+              size="small"
+              variant="outlined"
+              disabled={Boolean(generating)}
+              startIcon={<AutoFixHighOutlined fontSize="small" />}
+              onClick={() => handleKeygen('self_signed_cert')}
+            >
+              {t('settings.socks5.listeners.hy2.generateCert')}
+            </Button>
+          )}
+        </Stack>
+        <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)' } }}>
+          <TextField
+            select
+            label={t('settings.socks5.listeners.hy2.tlsMode')}
+            value={tlsMode}
+            onChange={(e) => handleTlsModeChange(e.target.value)}
+          >
+            {allowNone && <MenuItem value="none">{t('settings.socks5.listeners.tlsModeNone')}</MenuItem>}
+            {allowSelfSigned && <MenuItem value="self_signed">{t('settings.socks5.listeners.hy2.tlsSelfSigned')}</MenuItem>}
+            <MenuItem value="custom_pem">{t('settings.socks5.listeners.hy2.tlsCustomPem')}</MenuItem>
+          </TextField>
+          {tlsMode !== 'none' && (
+            <TextField
+              label={t('settings.socks5.listeners.hy2.sni')}
+              value={form.protocolOptions.tlsSni}
+              onChange={(e) => handleTlsSniChange(e.target.value)}
+              helperText={t('settings.socks5.listeners.hy2.sniHelper')}
+            />
+          )}
+        </Box>
+        {tlsMode === 'self_signed' && form.protocolOptions.certFingerprint && (
+          <Typography
+            variant="caption"
+            color="text.secondary"
+            sx={{
+              fontFamily: 'monospace',
+              overflowWrap: 'anywhere',
+              textDecoration: form.protocolOptions.disableCertPin ? 'line-through' : 'none',
+              opacity: form.protocolOptions.disableCertPin ? 0.65 : 1
+            }}
+          >
+            pinSHA256: {form.protocolOptions.certFingerprint}
+            {form.protocolOptions.disableCertPin ? ` (${t('settings.socks5.listeners.certPinOmittedTag')})` : ''}
+          </Typography>
+        )}
+        {tlsMode === 'self_signed' && form.protocol !== 'tuic' && form.protocol !== 'vmess' && (
+          <Stack spacing={0.25}>
+            <FormControlLabel
+              control={
+                <Switch
+                  checked={Boolean(form.protocolOptions.disableCertPin)}
+                  onChange={(e) => updateOpts({ disableCertPin: e.target.checked })}
+                />
+              }
+              label={t('settings.socks5.listeners.disableCertPin')}
+            />
+            <Typography variant="caption" color="text.secondary">
+              {t('settings.socks5.listeners.disableCertPinHelper')}
+            </Typography>
+          </Stack>
+        )}
+        {tlsMode === 'custom_pem' && (
+          <Stack spacing={1.5}>
+            <Typography variant="caption" color="text.secondary">
+              {t('settings.socks5.listeners.customPemNoPinHelper')}
+            </Typography>
+            <TextField
+              multiline
+              minRows={3}
+              label={t('settings.socks5.listeners.hy2.certificatePem')}
+              placeholder="-----BEGIN CERTIFICATE-----"
+              value={form.protocolOptions.tlsCertificate}
+              onChange={(e) => updateOpts({ tlsCertificate: e.target.value })}
+              slotProps={{ input: { sx: { fontFamily: 'monospace', fontSize: '0.8rem' } } }}
+            />
+            <TextField
+              multiline
+              minRows={3}
+              label={t('settings.socks5.listeners.hy2.privateKeyPem')}
+              placeholder={
+                form.protocolOptions.hasTlsKey ? t('settings.socks5.listeners.secretSavedPlaceholder') : '-----BEGIN PRIVATE KEY-----'
+              }
+              value={form.protocolOptions.tlsPrivateKey}
+              onChange={(e) => updateOpts({ tlsPrivateKey: e.target.value })}
+              slotProps={{ input: { sx: { fontFamily: 'monospace', fontSize: '0.8rem' } } }}
+            />
+          </Stack>
+        )}
+        {tlsMode !== 'none' && form.protocol !== 'vmess' && (
+          <Stack spacing={0.25}>
+            <FormControlLabel
+              control={
+                <Switch
+                  checked={lockAllowInsecure ? true : Boolean(form.protocolOptions.allowInsecure)}
+                  disabled={lockAllowInsecure}
+                  onChange={(e) => updateOpts({ allowInsecure: e.target.checked })}
+                />
+              }
+              label={t('settings.socks5.listeners.hy2.allowInsecure')}
+            />
+            {lockAllowInsecure && (
+              <Typography variant="caption" color="text.secondary">
+                {t('settings.socks5.listeners.tuic.selfSignedAllowInsecureLocked')}
+              </Typography>
+            )}
+          </Stack>
+        )}
+      </>
+    );
+  };
 
   return (
     <>
@@ -504,7 +934,12 @@ export default function Socks5Listeners({ showMessage, onChanged, statusListener
               const runtime = statusListeners?.find((item) => item.id === listener.id) || listener;
               const profile = profiles.find((item) => item.id === listener.defaultProfileId);
               const isEnc = isEncryptedProtocol(listener.protocol);
-              const transports = Array.isArray(runtime.transports) && runtime.transports.length > 0 ? runtime.transports : ['tcp'];
+              const transports =
+                Array.isArray(runtime.transports) && runtime.transports.length > 0
+                  ? runtime.transports
+                  : getListenerTransports(listener.protocol, listener.protocolOptions);
+              const { udpMode } = getListenerUdpCapability(runtime);
+              const udpChipColor = getUdpChipColor(udpMode);
               const pubHost = runtime.effectivePublicHost || listener.publicHost || globalPublicHost || '';
               const pubPort = runtime.effectivePublicPort || listener.publicPort || listener.port;
               return (
@@ -529,6 +964,14 @@ export default function Socks5Listeners({ showMessage, onChanged, statusListener
                         {transports.map((tr) => (
                           <Chip key={tr} size="small" variant="outlined" label={String(tr).toUpperCase()} />
                         ))}
+                        <Tooltip title={t(`settings.socks5.listeners.udpCapability.tooltip.${udpMode}`)}>
+                          <Chip
+                            size="small"
+                            variant="outlined"
+                            color={udpChipColor}
+                            label={t(`settings.socks5.listeners.udpCapability.short.${udpMode}`)}
+                          />
+                        </Tooltip>
                         {!listener.enabled && <Chip size="small" label={t('common.disabled')} />}
                       </Stack>
                       <Typography
@@ -623,51 +1066,69 @@ export default function Socks5Listeners({ showMessage, onChanged, statusListener
               <Typography variant="subtitle2" sx={{ mb: 1 }}>
                 {t('settings.socks5.listeners.protocolGroupEncrypted')}
               </Typography>
-              <Box sx={{ display: 'grid', gap: 1, gridTemplateColumns: { xs: '1fr', sm: 'repeat(3, 1fr)' } }}>
-                {[
-                  { id: 'vless', transport: 'TCP', badge: t('settings.socks5.listeners.badges.certFree') },
-                  { id: 'shadowsocks', transport: 'TCP+UDP', badge: t('settings.socks5.listeners.badges.ss2022') },
-                  { id: 'hysteria2', transport: 'UDP', badge: t('settings.socks5.listeners.badges.udpFast') }
-                ].map((item) => {
-                  const selected = form.protocol === item.id;
+              <Box sx={{ display: 'grid', gap: 1, gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)', md: 'repeat(4, 1fr)' } }}>
+                {ENCRYPTED_PROTOCOL_LIST.map((protoId) => {
+                  const meta = GATEWAY_PROTOCOL_META[protoId];
+                  const selected = form.protocol === protoId;
+                  const transportLabel = meta.transports.map((tr) => tr.toUpperCase()).join('+');
+                  const udpColor = getUdpChipColor(meta.udpMode);
                   return (
-                    <Box
-                      key={item.id}
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => handleProtocolChange(item.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          handleProtocolChange(item.id);
-                        }
-                      }}
+                    <ButtonBase
+                      key={protoId}
+                      aria-pressed={selected}
+                      onClick={() => handleProtocolChange(protoId)}
                       sx={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'stretch',
+                        textAlign: 'left',
                         p: 1.25,
                         border: 1.5,
                         borderColor: selected ? 'primary.main' : 'divider',
                         borderRadius: 1.5,
                         bgcolor: selected ? 'action.selected' : 'background.default',
-                        cursor: 'pointer'
+                        transition: 'border-color 140ms ease, background-color 140ms ease',
+                        '&:hover': { borderColor: selected ? 'primary.main' : 'text.secondary' },
+                        '&.Mui-focusVisible': { outline: '2px solid', outlineColor: 'primary.main', outlineOffset: 2 }
                       }}
                     >
-                      <Stack direction="row" spacing={0.75} alignItems="center" justifyContent="space-between">
-                        <Typography variant="subtitle2">{t(`settings.socks5.listeners.protocols.${item.id}`)}</Typography>
-                        <Chip size="small" variant="outlined" label={item.transport} />
+                      <Stack direction="row" spacing={0.5} alignItems="center" justifyContent="space-between" sx={{ width: '100%' }}>
+                        <Typography variant="subtitle2" noWrap>
+                          {t(`settings.socks5.listeners.protocols.${protoId}`)}
+                        </Typography>
+                        <Chip size="small" variant="outlined" label={transportLabel} sx={{ height: 20, fontSize: '0.68rem' }} />
                       </Stack>
-                      <Typography variant="caption" color="text.secondary">
-                        {item.badge}
-                      </Typography>
-                    </Box>
+                      <Stack
+                        direction="row"
+                        spacing={0.5}
+                        alignItems="center"
+                        justifyContent="space-between"
+                        sx={{ mt: 0.75, width: '100%' }}
+                      >
+                        <Typography variant="caption" color="text.secondary" noWrap>
+                          {t(`settings.socks5.listeners.badges.${meta.badge}`)}
+                        </Typography>
+                        <Chip
+                          size="small"
+                          variant="outlined"
+                          color={udpColor}
+                          label={t(`settings.socks5.listeners.udpCapability.short.${meta.udpMode}`)}
+                          sx={{ height: 19, fontSize: '0.66rem' }}
+                        />
+                      </Stack>
+                    </ButtonBase>
                   );
                 })}
               </Box>
 
-              <Typography variant="subtitle2" sx={{ mt: 1.5, mb: 1 }}>
-                {t('settings.socks5.listeners.protocolGroupLocal')}
-              </Typography>
+              <Stack direction="row" spacing={1} alignItems="center" useFlexGap flexWrap="wrap" sx={{ mt: 1.5, mb: 0.75 }}>
+                <Typography variant="subtitle2">{t('settings.socks5.listeners.protocolGroupLocal')}</Typography>
+                <Typography variant="caption" color="text.secondary">
+                  {t('settings.socks5.listeners.localProtocolUdpHint')}
+                </Typography>
+              </Stack>
               <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
-                {['mixed', 'socks5', 'http'].map((item) => (
+                {LOCAL_PROTOCOL_LIST.map((item) => (
                   <Chip
                     key={item}
                     clickable
@@ -687,10 +1148,15 @@ export default function Socks5Listeners({ showMessage, onChanged, statusListener
               <TextField
                 label={t('settings.socks5.listeners.id')}
                 value={form.id}
-                disabled={Boolean(editingID)}
                 onChange={(event) => setForm((previous) => ({ ...previous, id: event.target.value.toLowerCase() }))}
-                helperText={t('settings.socks5.listeners.idHelper')}
-                error={!editingID && form.id !== '' && !idValid}
+                helperText={
+                  idDuplicate
+                    ? t('settings.socks5.listeners.idDuplicate')
+                    : idRenamed
+                      ? t('settings.socks5.listeners.idRenameHelper')
+                      : t('settings.socks5.listeners.idHelper')
+                }
+                error={(form.id !== '' && !idValid) || idDuplicate}
               />
               <TextField
                 label={t('settings.socks5.listeners.address')}
@@ -930,73 +1396,8 @@ export default function Socks5Listeners({ showMessage, onChanged, statusListener
 
             {form.protocol === 'hysteria2' && (
               <Stack spacing={2} sx={{ p: 2, border: 1, borderColor: 'divider', borderRadius: 1.5, bgcolor: 'background.default' }}>
-                <Stack direction="row" spacing={1} alignItems="center" justifyContent="space-between" useFlexGap flexWrap="wrap">
-                  <Typography variant="subtitle2">Hysteria2 (QUIC / UDP)</Typography>
-                  {form.protocolOptions.tlsMode === 'self_signed' && (
-                    <Button
-                      size="small"
-                      variant="outlined"
-                      disabled={Boolean(generating)}
-                      startIcon={<AutoFixHighOutlined fontSize="small" />}
-                      onClick={() => handleKeygen('self_signed_cert')}
-                    >
-                      {t('settings.socks5.listeners.hy2.generateCert')}
-                    </Button>
-                  )}
-                </Stack>
-                <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)' } }}>
-                  <TextField
-                    select
-                    label={t('settings.socks5.listeners.hy2.tlsMode')}
-                    value={form.protocolOptions.tlsMode}
-                    onChange={(e) =>
-                      updateOpts({
-                        tlsMode: e.target.value,
-                        allowInsecure: e.target.value === 'self_signed'
-                      })
-                    }
-                  >
-                    <MenuItem value="self_signed">{t('settings.socks5.listeners.hy2.tlsSelfSigned')}</MenuItem>
-                    <MenuItem value="custom_pem">{t('settings.socks5.listeners.hy2.tlsCustomPem')}</MenuItem>
-                  </TextField>
-                  <TextField
-                    label={t('settings.socks5.listeners.hy2.sni')}
-                    value={form.protocolOptions.tlsSni}
-                    onChange={(e) => updateOpts({ tlsSni: e.target.value })}
-                    helperText={t('settings.socks5.listeners.hy2.sniHelper')}
-                  />
-                </Box>
-                {form.protocolOptions.certFingerprint && (
-                  <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace', overflowWrap: 'anywhere' }}>
-                    pinSHA256: {form.protocolOptions.certFingerprint}
-                  </Typography>
-                )}
-                {form.protocolOptions.tlsMode === 'custom_pem' && (
-                  <Stack spacing={1.5}>
-                    <TextField
-                      multiline
-                      minRows={3}
-                      label={t('settings.socks5.listeners.hy2.certificatePem')}
-                      placeholder="-----BEGIN CERTIFICATE-----"
-                      value={form.protocolOptions.tlsCertificate}
-                      onChange={(e) => updateOpts({ tlsCertificate: e.target.value })}
-                      slotProps={{ input: { sx: { fontFamily: 'monospace', fontSize: '0.8rem' } } }}
-                    />
-                    <TextField
-                      multiline
-                      minRows={3}
-                      label={t('settings.socks5.listeners.hy2.privateKeyPem')}
-                      placeholder={
-                        form.protocolOptions.hasTlsKey
-                          ? t('settings.socks5.listeners.secretSavedPlaceholder')
-                          : '-----BEGIN PRIVATE KEY-----'
-                      }
-                      value={form.protocolOptions.tlsPrivateKey}
-                      onChange={(e) => updateOpts({ tlsPrivateKey: e.target.value })}
-                      slotProps={{ input: { sx: { fontFamily: 'monospace', fontSize: '0.8rem' } } }}
-                    />
-                  </Stack>
-                )}
+                <Typography variant="subtitle2">Hysteria2 (QUIC / UDP)</Typography>
+                {renderTlsFields({ allowNone: false })}
                 <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)' } }}>
                   <TextField
                     select
@@ -1051,14 +1452,146 @@ export default function Socks5Listeners({ showMessage, onChanged, statusListener
                     slotProps={{ htmlInput: { min: 0, max: 100000 } }}
                   />
                 </Box>
-                <FormControlLabel
-                  control={
-                    <Switch
-                      checked={Boolean(form.protocolOptions.allowInsecure)}
-                      onChange={(e) => updateOpts({ allowInsecure: e.target.checked })}
-                    />
-                  }
-                  label={t('settings.socks5.listeners.hy2.allowInsecure')}
+              </Stack>
+            )}
+
+            {form.protocol === 'vless_ws' && (
+              <Stack spacing={2} sx={{ p: 2, border: 1, borderColor: 'divider', borderRadius: 1.5, bgcolor: 'background.default' }}>
+                <Typography variant="subtitle2">VLESS TLS (WS / TCP)</Typography>
+                {renderTlsFields({ allowNone: false })}
+                <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)' } }}>
+                  <TextField
+                    select
+                    label={t('settings.socks5.listeners.transportMode')}
+                    value={form.protocolOptions.transport || 'ws'}
+                    onChange={(e) =>
+                      updateOpts({
+                        transport: e.target.value,
+                        wsPath: form.protocolOptions.wsPath || getDefaultWsPath('vless_ws'),
+                        vlessFlow: form.protocolOptions.vlessFlow || 'xtls-rprx-vision'
+                      })
+                    }
+                  >
+                    <MenuItem value="ws">WebSocket (WS)</MenuItem>
+                    <MenuItem value="tcp">TCP (Vision / Direct)</MenuItem>
+                  </TextField>
+                  <TextField
+                    select
+                    label={t('settings.socks5.listeners.vless.fingerprint')}
+                    value={form.protocolOptions.realityFingerprint}
+                    onChange={(e) => updateOpts({ realityFingerprint: e.target.value })}
+                  >
+                    {['chrome', 'firefox', 'safari', 'ios', 'edge', 'random'].map((fp) => (
+                      <MenuItem key={fp} value={fp}>
+                        {fp}
+                      </MenuItem>
+                    ))}
+                  </TextField>
+                  {(form.protocolOptions.transport || 'ws') === 'tcp' && (
+                    <TextField
+                      select
+                      label={t('settings.socks5.listeners.vless.flow')}
+                      value={form.protocolOptions.vlessFlow || 'xtls-rprx-vision'}
+                      onChange={(e) => updateOpts({ vlessFlow: e.target.value })}
+                    >
+                      <MenuItem value="xtls-rprx-vision">xtls-rprx-vision</MenuItem>
+                      <MenuItem value="none">none</MenuItem>
+                    </TextField>
+                  )}
+                </Box>
+                {(form.protocolOptions.transport || 'ws') === 'ws' && renderWebSocketFields('vless_ws')}
+              </Stack>
+            )}
+
+            {form.protocol === 'trojan' && (
+              <Stack spacing={2} sx={{ p: 2, border: 1, borderColor: 'divider', borderRadius: 1.5, bgcolor: 'background.default' }}>
+                <Typography variant="subtitle2">Trojan (TLS)</Typography>
+                {renderTlsFields({ allowNone: false })}
+                <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)' } }}>
+                  <TextField
+                    select
+                    label={t('settings.socks5.listeners.transportMode')}
+                    value={form.protocolOptions.transport || 'tcp'}
+                    onChange={(e) =>
+                      updateOpts({ transport: e.target.value, wsPath: form.protocolOptions.wsPath || getDefaultWsPath('trojan') })
+                    }
+                  >
+                    <MenuItem value="tcp">TCP</MenuItem>
+                    <MenuItem value="ws">WebSocket (WS)</MenuItem>
+                  </TextField>
+                </Box>
+                {form.protocolOptions.transport === 'ws' && renderWebSocketFields('trojan')}
+              </Stack>
+            )}
+
+            {form.protocol === 'vmess' && (
+              <Stack spacing={2} sx={{ p: 2, border: 1, borderColor: 'divider', borderRadius: 1.5, bgcolor: 'background.default' }}>
+                <Typography variant="subtitle2">VMess (AEAD)</Typography>
+                <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)' } }}>
+                  <TextField
+                    select
+                    label={t('settings.socks5.listeners.transportMode')}
+                    value={form.protocolOptions.transport || 'ws'}
+                    onChange={(e) =>
+                      updateOpts({ transport: e.target.value, wsPath: form.protocolOptions.wsPath || getDefaultWsPath('vmess') })
+                    }
+                  >
+                    <MenuItem value="ws">WebSocket (WS)</MenuItem>
+                    <MenuItem value="tcp">TCP</MenuItem>
+                  </TextField>
+                </Box>
+                {(form.protocolOptions.transport || 'ws') === 'ws' && renderWebSocketFields('vmess')}
+                {renderTlsFields({ allowNone: true, allowSelfSigned: false })}
+              </Stack>
+            )}
+
+            {form.protocol === 'tuic' && (
+              <Stack spacing={2} sx={{ p: 2, border: 1, borderColor: 'divider', borderRadius: 1.5, bgcolor: 'background.default' }}>
+                <Typography variant="subtitle2">TUIC v5 (QUIC / UDP)</Typography>
+                {renderTlsFields({ allowNone: false })}
+                <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', sm: 'repeat(3, 1fr)' } }}>
+                  <TextField
+                    select
+                    label={t('settings.socks5.listeners.tuic.congestionControl')}
+                    value={form.protocolOptions.congestionControl || 'bbr'}
+                    onChange={(e) => updateOpts({ congestionControl: e.target.value })}
+                  >
+                    <MenuItem value="bbr">BBR</MenuItem>
+                    <MenuItem value="cubic">CUBIC</MenuItem>
+                    <MenuItem value="new_reno">New Reno</MenuItem>
+                  </TextField>
+                  <TextField
+                    select
+                    label={t('settings.socks5.listeners.tuic.udpRelayMode')}
+                    value={form.protocolOptions.udpRelayMode || 'native'}
+                    onChange={(e) => updateOpts({ udpRelayMode: e.target.value })}
+                  >
+                    <MenuItem value="native">native</MenuItem>
+                    <MenuItem value="quic">quic</MenuItem>
+                  </TextField>
+                  <TextField
+                    label="ALPN"
+                    value={form.protocolOptions.alpnText}
+                    onChange={(e) => updateOpts({ alpnText: e.target.value })}
+                    placeholder="h3"
+                  />
+                </Box>
+              </Stack>
+            )}
+
+            {form.protocol === 'anytls' && (
+              <Stack spacing={2} sx={{ p: 2, border: 1, borderColor: 'divider', borderRadius: 1.5, bgcolor: 'background.default' }}>
+                <Typography variant="subtitle2">AnyTLS</Typography>
+                {renderTlsFields({ allowNone: false })}
+                <TextField
+                  multiline
+                  minRows={2}
+                  label={t('settings.socks5.listeners.anytls.paddingScheme')}
+                  value={form.protocolOptions.paddingScheme}
+                  onChange={(e) => updateOpts({ paddingScheme: e.target.value })}
+                  placeholder={t('settings.socks5.listeners.anytls.paddingPlaceholder')}
+                  helperText={t('settings.socks5.listeners.anytls.paddingHelper')}
+                  slotProps={{ input: { sx: { fontFamily: 'monospace', fontSize: '0.8rem' } } }}
                 />
               </Stack>
             )}
@@ -1128,6 +1661,7 @@ export default function Socks5Listeners({ showMessage, onChanged, statusListener
                 <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
                   Docker: {previewDockerEntries.map((entry) => `-p ${entry}`).join(' ')}
                 </Typography>
+                <Typography variant="caption">{t(`settings.socks5.listeners.udpCapability.preview.${previewUdp.udpMode}`)}</Typography>
                 {encrypted && (
                   <Typography variant="caption">
                     {previewAccountCount === 0

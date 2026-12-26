@@ -38,6 +38,7 @@ type adapterPool struct {
 	entries map[string]*adapterEntry
 	factory adapterFactory
 	keyFunc func(models.Node) string
+	resolve func(models.Node) (string, func() (constant.Proxy, error))
 	closed  bool
 	clock   uint64
 	maxSize int
@@ -51,6 +52,10 @@ type resolvedNodeDialer struct {
 }
 
 func resolveNodeDialerNode(node models.Node) (models.Node, bool) {
+	switch node.DialerProxyMode {
+	case models.NodeDialerTestOnly, models.NodeDialerOff, models.NodeDialerInherit, models.NodeDialerGroup:
+		return models.Node{}, false
+	}
 	if node.DialerProxyNodeID > 0 {
 		if front, ok := models.GetNodeByID(node.DialerProxyNodeID); ok && front != nil && strings.TrimSpace(front.Link) != "" && front.ID != node.ID {
 			return *front, true
@@ -71,18 +76,24 @@ func resolveNodeDialer(node models.Node) resolvedNodeDialer {
 	return resolvedNodeDialer{}
 }
 
-func dialerAdapterKey(node models.Node) string {
-	base := adapterKey(node)
-	dialer := resolveNodeDialer(node)
+func dialerPathKeyForResolved(dialer resolvedNodeDialer) string {
 	if dialer.name == "" || dialer.link == "" {
-		return base + "|direct"
+		return "direct"
 	}
 	dialerHash := dialer.linkHash
 	if dialerHash == "" {
 		sum := sha256.Sum256([]byte(dialer.link))
 		dialerHash = hex.EncodeToString(sum[:])
 	}
-	return fmt.Sprintf("%s|dialer:%d:%s:%s", base, dialer.id, dialer.name, dialerHash)
+	return fmt.Sprintf("dialer:%d:%s:%s", dialer.id, dialer.name, dialerHash)
+}
+
+func dialerAdapterKeyForResolved(node models.Node, dialer resolvedNodeDialer) string {
+	return adapterKey(node) + "|" + dialerPathKeyForResolved(dialer)
+}
+
+func dialerAdapterKey(node models.Node) string {
+	return dialerAdapterKeyForResolved(node, resolveNodeDialer(node))
 }
 
 func newAdapterPool(factory adapterFactory) *adapterPool {
@@ -96,16 +107,29 @@ func newAdapterPool(factory adapterFactory) *adapterPool {
 
 func newAdapterPoolWithDialer(respectNodeDialer bool) *adapterPool {
 	if !respectNodeDialer {
-		return newAdapterPool(nil)
+		return newAdapterPool(func(node models.Node) (constant.Proxy, error) {
+			return mihomo.GetMihomoAdapterForCheck(node.Link, mihomo.CheckDialer{OmitEmbedded: true})
+		})
 	}
 	pool := newAdapterPool(func(node models.Node) (constant.Proxy, error) {
 		dialer := resolveNodeDialer(node)
 		if dialer.name != "" && dialer.link != "" {
 			return mihomo.GetMihomoAdapterForCheck(node.Link, mihomo.CheckDialer{Name: dialer.name, Link: dialer.link})
 		}
-		return mihomo.GetMihomoAdapter(node.Link)
+		return mihomo.GetMihomoAdapterForCheck(node.Link, mihomo.CheckDialer{OmitEmbedded: node.OmitsSubscriptionDialer()})
 	})
 	pool.keyFunc = dialerAdapterKey
+	pool.resolve = func(node models.Node) (string, func() (constant.Proxy, error)) {
+		dialer := resolveNodeDialer(node)
+		key := dialerAdapterKeyForResolved(node, dialer)
+		build := func() (constant.Proxy, error) {
+			if dialer.name != "" && dialer.link != "" {
+				return mihomo.GetMihomoAdapterForCheck(node.Link, mihomo.CheckDialer{Name: dialer.name, Link: dialer.link})
+			}
+			return mihomo.GetMihomoAdapterForCheck(node.Link, mihomo.CheckDialer{OmitEmbedded: node.OmitsSubscriptionDialer()})
+		}
+		return key, build
+	}
 	return pool
 }
 
@@ -118,11 +142,18 @@ func adapterNodePrefix(node models.Node) string {
 }
 
 func (p *adapterPool) acquire(node models.Node) (constant.Proxy, *adapterLease, error) {
-	keyFn := p.keyFunc
-	if keyFn == nil {
-		keyFn = adapterKey
+	var key string
+	var build func() (constant.Proxy, error)
+	if p.resolve != nil {
+		key, build = p.resolve(node)
+	} else {
+		keyFn := p.keyFunc
+		if keyFn == nil {
+			keyFn = adapterKey
+		}
+		key = keyFn(node)
+		build = func() (constant.Proxy, error) { return p.factory(node) }
 	}
-	key := keyFn(node)
 	prefix := adapterNodePrefix(node)
 
 	p.mu.Lock()
@@ -147,7 +178,7 @@ func (p *adapterPool) acquire(node models.Node) (constant.Proxy, *adapterLease, 
 			}
 		}
 	}
-	adapter, err := p.factory(node)
+	adapter, err := build()
 	if err != nil {
 		p.mu.Unlock()
 		closeAdapters(toClose)

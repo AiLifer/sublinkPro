@@ -38,7 +38,7 @@ func (t *nodeRuntimeTable) stateLocked(node models.Node, key nodeStateKey) *node
 		t.states[key] = state
 		t.versions.add(key.nodeID)
 	}
-	t.versions.remember(node, key)
+	t.versions.remember(node, rawLinkHash(node), key)
 	return state
 }
 
@@ -76,8 +76,9 @@ func (t *nodeRuntimeTable) recordFailure(node models.Node) {
 }
 
 func (t *nodeRuntimeTable) metrics(node models.Node) nodeRuntimeState {
+	signature := rawLinkHash(node)
 	t.mu.Lock()
-	key, tracked := t.versions.lookup(node)
+	key, tracked := t.versions.lookup(node, signature)
 	if key.config == "" {
 		t.mu.Unlock()
 		if !tracked {
@@ -85,7 +86,7 @@ func (t *nodeRuntimeTable) metrics(node models.Node) nodeRuntimeState {
 		}
 		key = stateKey(node)
 		t.mu.Lock()
-		t.versions.remember(node, key)
+		t.versions.remember(node, signature, key)
 	}
 	defer t.mu.Unlock()
 	state := t.states[key]
@@ -133,6 +134,41 @@ func (t *nodeRuntimeTable) retain(allowed map[int]nodeStateKey) {
 			t.versions.remove(key.nodeID)
 		}
 	}
+	t.mu.Unlock()
+}
+
+func (t *nodeRuntimeTable) copyFrom(src *nodeRuntimeTable) {
+	if t == nil || src == nil || t == src {
+		return
+	}
+	src.mu.Lock()
+	copied := make(map[nodeStateKey]*nodeRuntimeState, len(src.states))
+	for key, state := range src.states {
+		if state == nil {
+			continue
+		}
+		if state.SuccessfulConnections == 0 && state.FailedConnections == 0 && state.LastSelectedAt.IsZero() {
+			continue
+		}
+		clone := *state
+		clone.ActiveConnections = 0
+		copied[key] = &clone
+	}
+	copiedVersions := make(trackedNodeVersions, len(src.versions))
+	for key := range copied {
+		version := copiedVersions[key.nodeID]
+		version.observations++
+		if srcVersion, ok := src.versions[key.nodeID]; ok && srcVersion.key == key {
+			version.signature = srcVersion.signature
+			version.key = srcVersion.key
+		}
+		copiedVersions[key.nodeID] = version
+	}
+	src.mu.Unlock()
+
+	t.mu.Lock()
+	t.states = copied
+	t.versions = copiedVersions
 	t.mu.Unlock()
 }
 

@@ -201,7 +201,7 @@ func updateGatewayAccount(_ context.Context, _ requestState, input gatewayAccoun
 		if !strings.EqualFold(row.ID, input.ID) {
 			continue
 		}
-		account := socks5.Account{ID: row.ID, Username: row.Username, ProfileID: row.ProfileID, Enabled: row.Enabled}
+		account := socks5.Account{ID: row.ID, Username: row.Username, DisplayName: row.DisplayName, ProfileID: row.ProfileID, Enabled: row.Enabled}
 		if input.Username != nil {
 			account.Username = *input.Username
 		}

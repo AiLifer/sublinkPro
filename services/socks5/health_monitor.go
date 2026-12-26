@@ -22,6 +22,7 @@ type HealthProbeFunc func(ctx context.Context, node models.Node, timeout time.Du
 
 type NodeHealthSnapshot struct {
 	ListenerID          string     `json:"listenerId,omitempty"`
+	DialerMode          string     `json:"dialerMode,omitempty"`
 	NodeID              int        `json:"nodeId"`
 	NodeName            string     `json:"nodeName"`
 	Status              string     `json:"status"`
@@ -97,11 +98,17 @@ type listenerHealthState struct {
 	state      nodeHealthState
 	listenerID string
 	health     *nodeHealth
+	dialerMode string
 }
 
-func (m *Manager) collectHealth() (HealthSummary, map[nodeStateKey]listenerHealthState) {
+type listenerHealthKey struct {
+	mode string
+	key  nodeStateKey
+}
+
+func (m *Manager) collectHealth() (HealthSummary, map[listenerHealthKey]listenerHealthState) {
 	var summary HealthSummary
-	nodes := make(map[nodeStateKey]listenerHealthState)
+	nodes := make(map[listenerHealthKey]listenerHealthState)
 	for _, runtime := range m.runtimeSnapshot() {
 		schedule := runtime.server.probeSchedule()
 		summary.Running = summary.Running || schedule.Running
@@ -111,23 +118,31 @@ func (m *Manager) collectHealth() (HealthSummary, map[nodeStateKey]listenerHealt
 		if schedule.NextSweepAt != nil && (summary.NextSweepAt == nil || schedule.NextSweepAt.Before(*summary.NextSweepAt)) {
 			summary.NextSweepAt = schedule.NextSweepAt
 		}
-		for _, health := range []*nodeHealth{runtime.server.router.health, runtime.server.router.dialerHealth} {
-			if health == nil {
+		modeTables := []struct {
+			mode   string
+			health *nodeHealth
+		}{
+			{mode: "direct", health: runtime.server.router.health},
+			{mode: "dialer", health: runtime.server.router.dialerHealth},
+		}
+		for _, entry := range modeTables {
+			if entry.health == nil {
 				continue
 			}
-			now := health.now()
-			health.mu.Lock()
-			for key, state := range health.states {
-				previous, found := nodes[key]
+			now := entry.health.now()
+			entry.health.mu.Lock()
+			for key, state := range entry.health.states {
+				aggKey := listenerHealthKey{mode: entry.mode, key: key}
+				previous, found := nodes[aggKey]
 				if !found || preferMonitoringHealth(*state, previous.state, now) {
-					nodes[key] = listenerHealthState{state: *state, listenerID: runtime.spec.ID, health: health}
+					nodes[aggKey] = listenerHealthState{state: *state, listenerID: runtime.currentID(), health: entry.health, dialerMode: entry.mode}
 				}
 			}
-			health.mu.Unlock()
+			entry.health.mu.Unlock()
 		}
 	}
 	for key, node := range nodes {
-		if !node.useCurrentNode(key) {
+		if !node.useCurrentNode(key.key) {
 			delete(nodes, key)
 			continue
 		}
@@ -145,13 +160,14 @@ func (observed *listenerHealthState) useCurrentNode(key nodeStateKey) bool {
 		return true
 	}
 	health := observed.health
+	signature := health.signature(*node)
 	health.mu.Lock()
-	current, _ := health.versions.lookup(*node)
+	current, _ := health.versions.lookup(*node, signature)
 	health.mu.Unlock()
 	if current.config == "" {
-		current = stateKey(*node)
+		current = health.key(*node)
 		health.mu.Lock()
-		health.versions.remember(*node, current)
+		health.versions.remember(*node, signature, current)
 		health.mu.Unlock()
 	}
 	if current != key {
@@ -218,6 +234,9 @@ func (h nodeHealthState) snapshot(now time.Time) NodeHealthSnapshot {
 func sortHealthSnapshots(nodes []NodeHealthSnapshot) {
 	sort.Slice(nodes, func(i, j int) bool {
 		if nodes[i].NodeName == nodes[j].NodeName {
+			if nodes[i].NodeID == nodes[j].NodeID {
+				return nodes[i].DialerMode < nodes[j].DialerMode
+			}
 			return nodes[i].NodeID < nodes[j].NodeID
 		}
 		return nodes[i].NodeName < nodes[j].NodeName
@@ -354,9 +373,6 @@ func (s *Server) runHealthSweepModes(ctx context.Context, directNodes, dialerNod
 		directNodes, dialerNodes = s.allProfileProbeTargets()
 	}
 	totalJobs := len(directNodes) + len(dialerNodes)
-	if totalJobs == 0 {
-		return
-	}
 	if !partial {
 		allNodes := make([]models.Node, 0, totalJobs)
 		allNodes = append(allNodes, directNodes...)
@@ -371,8 +387,15 @@ func (s *Server) runHealthSweepModes(ctx context.Context, directNodes, dialerNod
 			directAllowed[node.ID] = keys.values[index]
 		}
 		dialerAllowed := make(map[int]nodeStateKey, len(dialerNodes))
-		for index, node := range dialerNodes {
-			dialerAllowed[node.ID] = keys.values[len(directNodes)+index]
+		if s.router.dialerHealth != nil {
+			dialerKeys := newCandidateStateKeysWithFuncs(len(dialerNodes), dialerStateKey, dialerStateSignature)
+			s.router.dialerHealth.versions.collect(dialerNodes, dialerKeys)
+			if dialerKeys.resolve(dialerNodes) {
+				s.router.dialerHealth.versions.rememberCandidates(dialerNodes, dialerKeys)
+			}
+			for index, node := range dialerNodes {
+				dialerAllowed[node.ID] = dialerKeys.values[index]
+			}
 		}
 		allAllowed := make(map[int]nodeStateKey, len(allNodes))
 		for index, node := range allNodes {
@@ -383,6 +406,9 @@ func (s *Server) runHealthSweepModes(ctx context.Context, directNodes, dialerNod
 			s.router.dialerHealth.retain(dialerAllowed)
 		}
 		s.router.runtime.retain(allAllowed)
+	}
+	if totalJobs == 0 {
+		return
 	}
 	jobs := make(chan healthProbeJob)
 	var wg sync.WaitGroup
@@ -399,16 +425,17 @@ func (s *Server) runHealthSweepModes(ctx context.Context, directNodes, dialerNod
 					return
 				}
 				health := s.router.healthFor(job.respectNodeDialer)
-				health.markChecking(job.node)
+				healthKey := health.nodeKey(job.node)
+				health.markCheckingForKey(healthKey, job.node)
 				probeCtx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.HealthCheckTimeoutSeconds)*time.Second)
 				probeCtx = context.WithValue(probeCtx, respectNodeDialerKey{}, job.respectNodeDialer)
 				latency, probeErr := s.healthProbe(probeCtx, job.node, time.Duration(s.cfg.HealthCheckTimeoutSeconds)*time.Second)
 				cancel()
 				if probeErr != nil {
-					health.recordProbeFailureReason(job.node, time.Duration(s.cfg.FailureCooldownSeconds)*time.Second, s.sanitizeProbeError(job.node, probeErr))
+					health.recordProbeFailureReasonForKey(healthKey, job.node, time.Duration(s.cfg.FailureCooldownSeconds)*time.Second, s.sanitizeProbeError(job.node, probeErr))
 					continue
 				}
-				health.recordProbeSuccess(job.node, latency)
+				health.recordProbeSuccessForKey(healthKey, job.node, latency)
 			}
 		}()
 	}

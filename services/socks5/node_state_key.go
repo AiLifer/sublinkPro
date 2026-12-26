@@ -53,9 +53,27 @@ func stateKey(node models.Node) nodeStateKey {
 	return nodeStateKey{nodeID: node.ID, config: entry.key}
 }
 
+func dialerPathKey(node models.Node) string {
+	return dialerPathKeyForResolved(resolveNodeDialer(node))
+}
+
+// dialerStateKey separates dialer health by both outbound configuration and
+// front proxy path, so switching the front proxy starts from a clean state.
+func dialerHealthConfigKey(node models.Node) string {
+	return stateKey(node).config + "|" + dialerPathKey(node)
+}
+
+func dialerStateKey(node models.Node) nodeStateKey {
+	return nodeStateKey{nodeID: node.ID, config: dialerHealthConfigKey(node)}
+}
+
+func dialerStateSignature(node models.Node) string {
+	return rawLinkHash(node) + "|" + dialerPathKey(node)
+}
+
 type trackedNodeVersion struct {
 	observations int
-	linkHash     string
+	signature    string
 	key          nodeStateKey
 }
 
@@ -79,17 +97,17 @@ func (versions trackedNodeVersions) remove(id int) {
 	versions[id] = version
 }
 
-func (versions trackedNodeVersions) remember(node models.Node, key nodeStateKey) {
+func (versions trackedNodeVersions) remember(node models.Node, signature string, key nodeStateKey) {
 	if version, ok := versions[node.ID]; ok {
-		version.linkHash = rawLinkHash(node)
+		version.signature = signature
 		version.key = key
 		versions[node.ID] = version
 	}
 }
 
-func (versions trackedNodeVersions) lookup(node models.Node) (nodeStateKey, bool) {
+func (versions trackedNodeVersions) lookup(node models.Node, signature string) (nodeStateKey, bool) {
 	version, tracked := versions[node.ID]
-	if tracked && version.linkHash == rawLinkHash(node) {
+	if tracked && version.signature == signature {
 		return version.key, true
 	}
 	return nodeStateKey{}, tracked
@@ -98,10 +116,21 @@ func (versions trackedNodeVersions) lookup(node models.Node) (nodeStateKey, bool
 type candidateStateKeys struct {
 	values  []nodeStateKey
 	changed []bool
+	keyFunc func(models.Node) nodeStateKey
+	sigFunc func(models.Node) string
 }
 
 func newCandidateStateKeys(count int) candidateStateKeys {
-	return candidateStateKeys{values: make([]nodeStateKey, count), changed: make([]bool, count)}
+	return newCandidateStateKeysWithFuncs(count, stateKey, rawLinkHash)
+}
+
+func newCandidateStateKeysWithFuncs(count int, keyFunc func(models.Node) nodeStateKey, sigFunc func(models.Node) string) candidateStateKeys {
+	return candidateStateKeys{
+		values:  make([]nodeStateKey, count),
+		changed: make([]bool, count),
+		keyFunc: keyFunc,
+		sigFunc: sigFunc,
+	}
 }
 
 func (versions trackedNodeVersions) collect(nodes []models.Node, candidates candidateStateKeys) {
@@ -109,7 +138,7 @@ func (versions trackedNodeVersions) collect(nodes []models.Node, candidates cand
 		return
 	}
 	for i := range nodes {
-		key, tracked := versions.lookup(nodes[i])
+		key, tracked := versions.lookup(nodes[i], candidates.sigFunc(nodes[i]))
 		if key.config != "" {
 			candidates.values[i] = key
 		} else if tracked {
@@ -125,7 +154,7 @@ func (c candidateStateKeys) resolve(nodes []models.Node) bool {
 		if c.changed[i] {
 			changed = true
 			if c.values[i].config == "" {
-				c.values[i] = stateKey(nodes[i])
+				c.values[i] = c.keyFunc(nodes[i])
 			}
 		}
 	}
@@ -135,7 +164,7 @@ func (c candidateStateKeys) resolve(nodes []models.Node) bool {
 func (versions trackedNodeVersions) rememberCandidates(nodes []models.Node, candidates candidateStateKeys) {
 	for i, changed := range candidates.changed {
 		if changed {
-			versions.remember(nodes[i], candidates.values[i])
+			versions.remember(nodes[i], candidates.sigFunc(nodes[i]), candidates.values[i])
 		}
 	}
 }

@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -118,7 +119,20 @@ func GetGatewayDockerPorts(c *gin.Context) {
 		utils.FailWithI18n(c, "读取监听入口失败: "+err.Error(), "settings.socks5.api.listenerLoadFailed", map[string]any{"message": err.Error()})
 		return
 	}
-	mappings := socks5service.BuildDockerPortMappings(cfg, listeners)
+	mappings, conflicts := socks5service.BuildDockerPortMappingsChecked(cfg, listeners)
+	if len(conflicts) > 0 {
+		parts := make([]string, 0, len(conflicts))
+		for _, conflict := range conflicts {
+			parts = append(parts, fmt.Sprintf("%d/%s (%s)", conflict.HostPort, conflict.Transport, strings.Join(conflict.ListenerIDs, ", ")))
+		}
+		detail := strings.Join(parts, "; ")
+		utils.FailWithDataI18n(c, "检测到宿主机端口冲突: "+detail, gin.H{
+			"publicHost": cfg.PublicHost,
+			"mappings":   mappings,
+			"conflicts":  conflicts,
+		}, "settings.socks5.api.dockerPortConflict", map[string]any{"conflicts": detail})
+		return
+	}
 	composeLines := make([]string, 0, len(mappings))
 	flags := make([]string, 0, len(mappings))
 	for _, m := range mappings {
@@ -132,6 +146,7 @@ func GetGatewayDockerPorts(c *gin.Context) {
 	utils.OkDetailedI18n(c, "Docker 端口映射已生成", gin.H{
 		"publicHost":     cfg.PublicHost,
 		"mappings":       mappings,
+		"conflicts":      conflicts,
 		"composeSnippet": composeSnippet,
 		"dockerFlags":    strings.Join(flags, " "),
 	}, "settings.socks5.api.dockerPortsLoaded", nil)
@@ -365,16 +380,33 @@ func PreviewGatewaySubscription(c *gin.Context) {
 	utils.OkDetailedI18n(c, "网关节点预览已生成", nodes, "settings.socks5.api.exportLinksLoaded", nil)
 }
 
-func buildGatewaySubscriptionTemplateConfig(clashTemplate, surgeTemplate string) (string, error) {
+func buildGatewaySubscriptionTemplateConfig(clientType, clashTemplate, surgeTemplate string) (string, error) {
 	clashPath, surgePath, err := getSyntheticTemplatePaths()
 	if err != nil {
 		return "", err
 	}
+	normalizedClient := strings.ToLower(strings.TrimSpace(clientType))
+	usesClashTemplate := normalizedClient == "clash" || normalizedClient == "mihomo"
+	usesSurgeTemplate := normalizedClient == "surge"
 	if trimmed := strings.TrimSpace(clashTemplate); trimmed != "" {
-		clashPath = trimmed
+		if strings.Contains(trimmed, "://") || strings.Contains(trimmed, "..") {
+			if usesClashTemplate {
+				return "", errors.New("clash template must be a local template path")
+			}
+			utils.Warn("网关订阅包含无效 Clash 模板路径 %q，已为非 Clash 客户端忽略", trimmed)
+		} else {
+			clashPath = trimmed
+		}
 	}
 	if trimmed := strings.TrimSpace(surgeTemplate); trimmed != "" {
-		surgePath = trimmed
+		if strings.Contains(trimmed, "://") || strings.Contains(trimmed, "..") {
+			if usesSurgeTemplate {
+				return "", errors.New("surge template must be a local template path")
+			}
+			utils.Warn("网关订阅包含无效 Surge 模板路径 %q，已为非 Surge 客户端忽略", trimmed)
+		} else {
+			surgePath = trimmed
+		}
 	}
 	encoded, err := json.Marshal(map[string]string{
 		"clash": clashPath,
@@ -444,7 +476,7 @@ func GetGatewaySubscriptionClient(c *gin.Context) {
 			Source:   "gateway",
 		})
 	}
-	tmplConfig, err := buildGatewaySubscriptionTemplateConfig(sub.ClashTemplate, sub.SurgeTemplate)
+	tmplConfig, err := buildGatewaySubscriptionTemplateConfig(clientType, sub.ClashTemplate, sub.SurgeTemplate)
 	if err != nil {
 		utils.Warn("构建网关订阅模板配置失败: %v", err)
 		prepared := buildSyntheticFallbackResponse(clientType, "网关模板初始化失败")

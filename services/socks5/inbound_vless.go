@@ -36,12 +36,18 @@ func (v *vlessInboundHandler) Meta() InboundProtocolMeta {
 		SupportsMultiUser: true,
 		SupportsExport:    true,
 		RequiresCert:      false,
+		SupportsUDP:       true,
+		UDPMode:           UDPModeTunnel,
 		Badge:             "certFree",
 	}
 }
 
 func (v *vlessInboundHandler) Transports(_ ListenerProtocolOptions) []TransportProtocol {
 	return []TransportProtocol{TransportTCP}
+}
+
+func (v *vlessInboundHandler) SupportsUDP(_ ListenerProtocolOptions) (bool, string) {
+	return true, UDPModeTunnel
 }
 
 func (v *vlessInboundHandler) NormalizeOptions(input ListenerProtocolOptions, existing *ListenerProtocolOptions) (ListenerProtocolOptions, error) {

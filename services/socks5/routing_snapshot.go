@@ -110,6 +110,11 @@ func (s *Server) RoutingSnapshot(query RoutingSnapshotQuery) (RoutingSnapshotPag
 	return routingSnapshot(query, []*Server{s})
 }
 
+type nodeDialerUsage struct {
+	direct bool
+	dialer bool
+}
+
 func routingSnapshot(query RoutingSnapshotQuery, servers []*Server) (RoutingSnapshotPage, error) {
 	query = normalizeRoutingSnapshotQuery(query)
 	if len(servers) == 0 {
@@ -118,8 +123,32 @@ func routingSnapshot(query RoutingSnapshotQuery, servers []*Server) (RoutingSnap
 	var profile RoutingProfile
 	var nodes []models.Node
 	var err error
+	var modeUsage map[string]nodeDialerUsage
 	if query.AllProfiles {
-		nodes = servers[0].profiles.monitoringCandidates()
+		directNodes, dialerNodes := servers[0].allProfileProbeTargets()
+		modeUsage = make(map[string]nodeDialerUsage, len(directNodes)+len(dialerNodes))
+		nodes = make([]models.Node, 0, len(directNodes)+len(dialerNodes))
+		seen := make(map[string]struct{}, len(directNodes)+len(dialerNodes))
+		for _, node := range directNodes {
+			key := adapterKey(node)
+			usage := modeUsage[key]
+			usage.direct = true
+			modeUsage[key] = usage
+			if _, ok := seen[key]; !ok {
+				seen[key] = struct{}{}
+				nodes = append(nodes, node)
+			}
+		}
+		for _, node := range dialerNodes {
+			key := adapterKey(node)
+			usage := modeUsage[key]
+			usage.dialer = true
+			modeUsage[key] = usage
+			if _, ok := seen[key]; !ok {
+				seen[key] = struct{}{}
+				nodes = append(nodes, node)
+			}
+		}
 	} else {
 		profile, nodes, err = servers[0].candidateNodesForProfile(query.ProfileID)
 	}
@@ -140,7 +169,7 @@ func routingSnapshot(query RoutingSnapshotQuery, servers []*Server) (RoutingSnap
 			server.router.rememberStateKeys(nodes, keys)
 		}
 		runtimes = append(runtimes, server.router.runtime.snapshot(keys.values))
-		health = append(health, server.routingHealthStates(keys.values, query.AllProfiles, profile.RespectNodeDialer))
+		health = append(health, server.routingHealthStatesForNodes(nodes, query.AllProfiles, profile.RespectNodeDialer, modeUsage))
 		probeRunning = probeRunning || server.probeSchedule().Running
 	}
 	now := servers[0].router.health.now()
@@ -168,7 +197,7 @@ func routingSnapshot(query RoutingSnapshotQuery, servers []*Server) (RoutingSnap
 		}
 		item := buildNodeRoutingSnapshot(profile, node, health[source][key], runtimes[source][key], now)
 		if health[source][key].NodeID != 0 {
-			item.HealthListenerID = servers[source].listenerID
+			item.HealthListenerID = servers[source].currentListenerID()
 		}
 		item.ActiveConnections = totals.ActiveConnections
 		item.SuccessfulConnections = totals.SuccessfulConnections
@@ -205,26 +234,39 @@ func routingSnapshot(query RoutingSnapshotQuery, servers []*Server) (RoutingSnap
 	}, nil
 }
 
-func (s *Server) routingHealthStates(keys []nodeStateKey, allProfiles, respectNodeDialer bool) map[nodeStateKey]nodeHealthState {
-	sources := []*nodeHealth{s.router.healthFor(respectNodeDialer)}
-	if allProfiles && s.router.dialerHealth != nil {
-		sources = []*nodeHealth{s.router.health, s.router.dialerHealth}
-	}
+func (s *Server) routingHealthStatesForNodes(nodes []models.Node, allProfiles, respectNodeDialer bool, modeUsage map[string]nodeDialerUsage) map[nodeStateKey]nodeHealthState {
 	states := make(map[nodeStateKey]nodeHealthState)
-	for _, health := range sources {
+	mergeFrom := func(health *nodeHealth, node models.Node, merged *nodeHealthState, have *bool) {
 		if health == nil {
-			continue
+			return
+		}
+		copied, found := health.currentState(node)
+		if !found {
+			return
 		}
 		now := health.now()
-		health.mu.Lock()
-		for _, key := range keys {
-			if state := health.states[key]; state != nil {
-				if existing, ok := states[key]; !ok || preferMonitoringHealth(*state, existing, now) {
-					states[key] = *state
-				}
-			}
+		if !*have || preferMonitoringHealth(copied, *merged, now) {
+			*merged = copied
+			*have = true
 		}
-		health.mu.Unlock()
+	}
+	for _, node := range nodes {
+		var merged nodeHealthState
+		have := false
+		if allProfiles {
+			usage := modeUsage[adapterKey(node)]
+			if usage.direct {
+				mergeFrom(s.router.health, node, &merged, &have)
+			}
+			if usage.dialer {
+				mergeFrom(s.router.dialerHealth, node, &merged, &have)
+			}
+		} else {
+			mergeFrom(s.router.healthFor(respectNodeDialer), node, &merged, &have)
+		}
+		if have {
+			states[stateKey(node)] = merged
+		}
 	}
 	if len(states) == 0 {
 		return nil

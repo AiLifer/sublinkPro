@@ -160,6 +160,33 @@ func (r *sessionRegistry) setListenerID(listenerID string) {
 	r.mu.Unlock()
 }
 
+func (r *sessionRegistry) renameListenerID(listenerID string) {
+	normalized := strings.TrimSpace(listenerID)
+	r.mu.Lock()
+	r.listenerID = normalized
+	for _, session := range r.sessions {
+		session.mu.Lock()
+		session.ListenerID = normalized
+		session.mu.Unlock()
+	}
+	r.mu.Unlock()
+}
+
+func (r *sessionRegistry) copyCumulativeStatsFrom(src *sessionRegistry) {
+	if r == nil || src == nil || r == src {
+		return
+	}
+	stats := src.snapshotStats()
+	r.mu.Lock()
+	r.total.Store(stats.TotalConnections)
+	r.success.Store(stats.SuccessfulConnections)
+	r.failed.Store(stats.FailedConnections)
+	r.up.Store(stats.UploadBytes)
+	r.down.Store(stats.DownloadBytes)
+	r.baseline = GatewaySnapshot{}
+	r.mu.Unlock()
+}
+
 func clientIP(address string) string {
 	host, _, err := net.SplitHostPort(address)
 	if err == nil {

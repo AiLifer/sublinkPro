@@ -157,14 +157,18 @@ func normalizeAccountFields(account Account) (Account, error) {
 		return account, errors.New("SOCKS5 account password must contain 1-255 bytes")
 	}
 	if account.SS2022Key128 != "" {
-		if err := validateBase64KeyLength(account.SS2022Key128, 16); err != nil {
+		canonical, err := canonicalizeBase64Key(account.SS2022Key128, 16)
+		if err != nil {
 			return account, fmt.Errorf("invalid SS-2022 128-bit user key: %w", err)
 		}
+		account.SS2022Key128 = canonical
 	}
 	if account.SS2022Key256 != "" {
-		if err := validateBase64KeyLength(account.SS2022Key256, 32); err != nil {
+		canonical, err := canonicalizeBase64Key(account.SS2022Key256, 32)
+		if err != nil {
 			return account, fmt.Errorf("invalid SS-2022 256-bit user key: %w", err)
 		}
+		account.SS2022Key256 = canonical
 	}
 	return account, nil
 }
@@ -228,6 +232,9 @@ func loadAccountsRaw() ([]Account, bool, error) {
 		})
 		if normalizeErr != nil {
 			return nil, false, fmt.Errorf("invalid SOCKS5 account %q: %w", item.ID, normalizeErr)
+		}
+		if (k128 != "" && account.SS2022Key128 != k128) || (k256 != "" && account.SS2022Key256 != k256) {
+			needsSave = true
 		}
 		backfilled, backfillErr := ensureAccountProtocolSecrets(&account)
 		if backfillErr != nil {
@@ -503,9 +510,10 @@ func RoutingProfileReferencedByAccount(base Config, profileID string) (bool, err
 }
 
 type accountStore struct {
-	mu       sync.RWMutex
-	accounts map[string]Account
-	byIDMap  map[string]Account
+	mu        sync.RWMutex
+	accounts  map[string]Account
+	byIDMap   map[string]Account
+	byUUIDMap map[string]Account
 }
 
 func newAccountStore(base Config) (*accountStore, error) {
@@ -521,19 +529,31 @@ func newAccountStore(base Config) (*accountStore, error) {
 func (s *accountStore) replace(accounts []Account) {
 	mapped := make(map[string]Account, len(accounts))
 	byID := make(map[string]Account, len(accounts))
+	byUUID := make(map[string]Account, len(accounts))
 	for _, account := range accounts {
 		mapped[account.Username] = account
 		byID[account.ID] = account
+		if uid := strings.ToLower(strings.TrimSpace(account.UUID)); uid != "" {
+			byUUID[uid] = account
+		}
 	}
 	s.mu.Lock()
 	s.accounts = mapped
 	s.byIDMap = byID
+	s.byUUIDMap = byUUID
 	s.mu.Unlock()
 }
 
 func (s *accountStore) byID(id string) (Account, bool) {
 	s.mu.RLock()
 	account, ok := s.byIDMap[strings.ToLower(strings.TrimSpace(id))]
+	s.mu.RUnlock()
+	return account, ok
+}
+
+func (s *accountStore) byUUID(uid string) (Account, bool) {
+	s.mu.RLock()
+	account, ok := s.byUUIDMap[strings.ToLower(strings.TrimSpace(uid))]
 	s.mu.RUnlock()
 	return account, ok
 }

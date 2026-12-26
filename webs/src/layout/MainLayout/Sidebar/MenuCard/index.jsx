@@ -311,9 +311,9 @@ function MenuCard() {
             boxShadow: isDark ? `inset 0 1px 0 ${alpha(theme.palette.common.white, 0.02)}` : 'none'
           }}
         >
-          <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 0.75, minWidth: 0 }}>
-            <Box sx={{ minWidth: 0, flex: 1 }}>
-              <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 0.65, minWidth: 0 }}>
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.45, minWidth: 0 }}>
+            <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 0.5, flexWrap: 'wrap', minWidth: 0 }}>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.65, minWidth: 0 }}>
                 <Box
                   sx={{
                     width: 6,
@@ -321,91 +321,91 @@ function MenuCard() {
                     borderRadius: '50%',
                     bgcolor: statusColor,
                     boxShadow: `0 0 0 3px ${withAlpha(statusColor, isDark ? 0.14 : 0.1)}`,
-                    flexShrink: 0,
-                    mt: 0.6
+                    flexShrink: 0
                   }}
                 />
-                <Box sx={{ minWidth: 0, flex: 1 }}>
-                  <Typography
-                    variant="body2"
-                    sx={{
-                      color: statusTextColor,
-                      fontWeight: 700,
-                      lineHeight: 1.2,
-                      whiteSpace: 'nowrap'
-                    }}
-                  >
-                    {versionStatus.label}
-                  </Typography>
-                  <Typography
-                    variant="caption"
-                    sx={{
-                      display: 'block',
-                      mt: 0.2,
-                      color: statusHintColor,
-                      minWidth: 0,
-                      overflowWrap: 'anywhere'
-                    }}
-                  >
-                    {versionStatus.hint}
-                  </Typography>
-                </Box>
+                <Typography
+                  variant="body2"
+                  sx={{
+                    color: statusTextColor,
+                    fontWeight: 700,
+                    lineHeight: 1.2,
+                    whiteSpace: 'nowrap'
+                  }}
+                >
+                  {versionStatus.label}
+                </Typography>
               </Box>
+
+              {statusActionIsContained ? (
+                <Button
+                  size="small"
+                  variant="contained"
+                  color="warning"
+                  href={versionStatus.actionHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  sx={{
+                    minWidth: 'auto',
+                    px: 1.05,
+                    py: 0.35,
+                    fontSize: '0.72rem',
+                    lineHeight: 1,
+                    fontWeight: 700,
+                    color: ctaColor,
+                    bgcolor: ctaBackground,
+                    border: '1px solid',
+                    borderColor: ctaBorderColor,
+                    boxShadow: 'none',
+                    flexShrink: 0,
+                    '&:hover': {
+                      bgcolor: ctaHoverBackground,
+                      boxShadow: 'none'
+                    }
+                  }}
+                >
+                  {versionStatus.actionLabel}
+                </Button>
+              ) : (
+                <Button
+                  size="small"
+                  variant="text"
+                  href={versionStatus.actionHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  sx={{
+                    minWidth: 'auto',
+                    px: 0.6,
+                    py: 0.25,
+                    fontSize: '0.72rem',
+                    fontWeight: 600,
+                    color: mutedTextColor,
+                    '&:hover': {
+                      bgcolor: withAlpha(theme.palette.primary.main, isDark ? 0.12 : 0.06),
+                      color: statusTextColor
+                    },
+                    flexShrink: 0
+                  }}
+                >
+                  {versionStatus.actionLabel}
+                </Button>
+              )}
             </Box>
 
-            {statusActionIsContained ? (
-              <Button
-                size="small"
-                variant="contained"
-                color="warning"
-                href={versionStatus.actionHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                sx={{
-                  minWidth: 'auto',
-                  px: 1.05,
-                  py: 0.35,
-                  fontSize: '0.72rem',
-                  lineHeight: 1,
-                  fontWeight: 700,
-                  color: ctaColor,
-                  bgcolor: ctaBackground,
-                  border: '1px solid',
-                  borderColor: ctaBorderColor,
-                  boxShadow: 'none',
-                  flexShrink: 0,
-                  '&:hover': {
-                    bgcolor: ctaHoverBackground,
-                    boxShadow: 'none'
-                  }
-                }}
-              >
-                {versionStatus.actionLabel}
-              </Button>
-            ) : (
-              <Button
-                size="small"
-                variant="text"
-                href={versionStatus.actionHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                sx={{
-                  minWidth: 'auto',
-                  px: 0.6,
-                  py: 0.25,
-                  fontSize: '0.72rem',
-                  fontWeight: 600,
-                  color: mutedTextColor,
-                  '&:hover': {
-                    bgcolor: withAlpha(theme.palette.primary.main, isDark ? 0.12 : 0.06),
-                    color: statusTextColor
-                  },
-                  flexShrink: 0
-                }}
-              >
-                {versionStatus.actionLabel}
-              </Button>
-            )}
+            <Typography
+              variant="caption"
+              sx={{
+                display: 'block',
+                pl: 1.4,
+                color: statusHintColor,
+                minWidth: 0,
+                whiteSpace: 'normal',
+                lineHeight: 1.35,
+                overflowWrap: 'anywhere'
+              }}
+            >
+              {versionStatus.hint}
+            </Typography>
           </Box>
         </Box>
       </Box>

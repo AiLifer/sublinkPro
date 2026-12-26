@@ -134,6 +134,25 @@ func (t *stickySessionTable) remove(key string) {
 	t.mu.Unlock()
 }
 
+func (t *stickySessionTable) copyFrom(src *stickySessionTable) {
+	if t == nil || src == nil || t == src {
+		return
+	}
+	src.mu.Lock()
+	now := src.now()
+	copied := make(map[string]stickySessionLease, len(src.leases))
+	for key, lease := range src.leases {
+		if lease.expiresAt.After(now) {
+			copied[key] = lease
+		}
+	}
+	src.mu.Unlock()
+
+	t.mu.Lock()
+	t.leases = copied
+	t.mu.Unlock()
+}
+
 func (t *stickySessionTable) pruneLocked(now time.Time) {
 	for key, lease := range t.leases {
 		if !lease.expiresAt.After(now) {

@@ -4,14 +4,14 @@
 
 # Proxy Gateway
 
-The proxy gateway forwards client traffic through nodes stored in SublinkPro. Beyond local SOCKS5, HTTP, and Mixed listeners, it can run as a **public encrypted relay gateway** with **VLESS Reality**, **Shadowsocks (SS-2022 / AEAD)**, and **Hysteria2** inbounds (TCP + UDP) and export client-ready links and subscriptions.
+The proxy gateway forwards client traffic through nodes stored in SublinkPro. Beyond local SOCKS5, HTTP, and Mixed listeners, it can run as a **public encrypted relay gateway** with 8 encrypted inbounds — **VLESS Reality**, **VLESS TLS (WS / TCP)**, **Shadowsocks (SS-2022 / AEAD)**, **Hysteria2**, **Trojan**, **VMess**, **TUIC v5**, and **AnyTLS** — and export client-ready links and subscriptions.
 
-- **Listeners** define the inbound protocol, bind address/port, and optional Docker public host/port mapping.
+- **Listeners** define the inbound protocol, bind address/port, and optional Docker public host/port mapping. Listener IDs can be renamed in place while automatically updating linked gateway subscriptions and migrating runtime state.
 - **Routing policies** define candidate node selection, failover, sticky sessions, and optional multi-hop chaining (`respectNodeDialer`).
 - **Independent accounts / credentials** bind each identity to a routing policy and automatically provision a strong password, UUID, and SS-2022 user keys so **multiple accounts on a single port** route independently and expand into separate subscription nodes.
 - **Subscriptions** package selected encrypted listeners and accounts into a token-gated `/c/gateway?token=...` endpoint compatible with Clash, Mihomo, Sing-box, V2Ray, and Surge.
 
-## Public relay mode (VLESS Reality / Shadowsocks / Hysteria2)
+## Public relay mode (multi-protocol encrypted inbounds)
 
 To deploy SublinkPro as a front relay on a Docker public VPS:
 
@@ -21,9 +21,19 @@ To deploy SublinkPro as a front relay on a Docker public VPS:
    - Under **Access → Independent accounts**, create an account for each egress profile with an optional **Display / node label**. A strong password, UUID, and SS-2022 128/256-bit keys are provisioned automatically.
 3. **Create encrypted listeners**:
    - Click **New listener**, choose a public encrypted protocol, and bind `0.0.0.0`:
-     - **VLESS Reality (TCP)**: Certificate-free; generates X25519 keys and Short IDs in one click and can share the same port number with UDP Hysteria2.
-     - **Shadowsocks (TCP + UDP)**: Recommends `2022-blake3-aes-128-gcm` or `2022-blake3-aes-256-gcm` for native multi-user routing and UDP relay.
-     - **Hysteria2 (QUIC / UDP)**: Supports one-click self-signed TLS certificates (with `pinSHA256` fingerprint) or custom PEM certificates, plus optional Salamander obfuscation and bandwidth limits.
+
+| Protocol | Docker port transport | UDP forwarding | Highlights |
+| --- | --- | --- | --- |
+| **VLESS Reality** (`vless`) | TCP | Supported (UDP via TCP) | Certificate-free X25519 + Short ID; no host UDP port needed |
+| **VLESS TLS (WS / TCP)** (`vless_ws`) | TCP | Supported (UDP via TCP/TLS) | Supports WebSocket (CDN/reverse proxy with native 0-RTT `ed=2048`) or direct TCP (`xtls-rprx-vision` flow) with self-signed or custom PEM TLS (disable client Mux padding and TCP Brutal) |
+| **Shadowsocks** (`shadowsocks`) | TCP + UDP (UDP optional) | Supported (native UDP, toggleable) | Recommends SS-2022 (`2022-blake3-aes-128-gcm` / `256-gcm`) for native multi-user |
+| **Hysteria2** (`hysteria2`) | UDP (QUIC) | Supported (native QUIC/UDP) | High-loss acceleration; self-signed exports `pinSHA256`, custom PEM omits pin for safe renewals |
+| **Trojan** (`trojan`) | TCP | Supported (UDP via TLS/TCP) | TCP or WebSocket + TLS with per-account passwords; no host UDP port needed |
+| **VMess** (`vmess`) | TCP | Supported (UDP via TCP) | Defaults to AEAD + WebSocket (avoids self-signed cert issues); supports no outer TLS or CA-issued custom PEM TLS |
+| **TUIC v5** (`tuic`) | UDP (QUIC) | Supported (native QUIC/UDP) | Per-account UUID + password auth with BBR/CUBIC/New Reno and `native`/`quic` UDP relay (self-signed mode locks `allow_insecure=1`) |
+| **AnyTLS** (`anytls`) | TCP | Supported (UoT over TLS/TCP) | Traffic padding for anti-detection; relays UDP via UoT without opening host UDP ports |
+
+   - Local `SOCKS5`, `HTTP`, and `Mixed` listeners forward TCP only (**UDP is not supported**). The Listeners, Overview, and Quick Relay UIs display per-listener UDP capability badges (`Native UDP`, `UDP via TCP`, or `TCP only`).
    - If Docker maps a different host port, fill in **Public mapped port**. Copy the generated TCP/UDP `ports:` snippet from the **Docker VPS port mapping helper** in **Overview**.
 4. **Export links or share a gateway subscription**:
    - Click **Node links** on any encrypted listener to copy individual URIs or scan QR codes.

@@ -7,6 +7,7 @@ import Button from '@mui/material/Button';
 import Card from '@mui/material/Card';
 import CardContent from '@mui/material/CardContent';
 import CardHeader from '@mui/material/CardHeader';
+import Checkbox from '@mui/material/Checkbox';
 import Chip from '@mui/material/Chip';
 import Dialog from '@mui/material/Dialog';
 import DialogActions from '@mui/material/DialogActions';
@@ -29,6 +30,7 @@ import {
   deleteSocks5Account,
   generateGatewayKey,
   getSocks5Accounts,
+  getSocks5Listeners,
   getSocks5RoutingProfiles,
   updateSocks5Account
 } from 'api/proxyGateway';
@@ -60,9 +62,18 @@ export default function Socks5Accounts({ showMessage, onChanged }) {
   const { t } = useTranslation();
   const [accounts, setAccounts] = useState([]);
   const [profiles, setProfiles] = useState([]);
+  const [listeners, setListeners] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [deleting, setDeleting] = useState('');
+  const [deleteDialog, setDeleteDialog] = useState({
+    open: false,
+    account: null,
+    profile: null,
+    canDeleteProfile: false,
+    profileReferencedElsewhere: false,
+    deleteProfile: false
+  });
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingID, setEditingID] = useState('');
   const [form, setForm] = useState(emptyAccount);
@@ -74,9 +85,14 @@ export default function Socks5Accounts({ showMessage, onChanged }) {
     setLoading(true);
     setLoadError('');
     try {
-      const [accountsResponse, profilesResponse] = await Promise.all([getSocks5Accounts(), getSocks5RoutingProfiles()]);
+      const [accountsResponse, profilesResponse, listenersResponse] = await Promise.all([
+        getSocks5Accounts(),
+        getSocks5RoutingProfiles(),
+        getSocks5Listeners()
+      ]);
       setAccounts(Array.isArray(accountsResponse.data) ? accountsResponse.data : []);
       setProfiles(Array.isArray(profilesResponse.data) ? profilesResponse.data : []);
+      setListeners(Array.isArray(listenersResponse.data) ? listenersResponse.data : []);
     } catch (error) {
       setLoadError(errorMessage(t, error));
     } finally {
@@ -159,12 +175,36 @@ export default function Socks5Accounts({ showMessage, onChanged }) {
     }
   };
 
-  const remove = async (account) => {
-    if (!window.confirm(t('settings.socks5.accounts.deleteConfirm', { username: account.username }))) return;
+  const openDeleteDialog = (account) => {
+    const profile =
+      account.profileId && account.profileId !== 'default' ? profiles.find((item) => item.id === account.profileId) || null : null;
+    const otherAccountUses = Boolean(profile && accounts.some((item) => item.id !== account.id && item.profileId === profile.id));
+    const listenerUses = Boolean(profile && listeners.some((item) => item.defaultProfileId === profile.id));
+    const canDeleteProfile = Boolean(profile && !otherAccountUses && !listenerUses);
+    setDeleteDialog({
+      open: true,
+      account,
+      profile,
+      canDeleteProfile,
+      profileReferencedElsewhere: Boolean(profile && (otherAccountUses || listenerUses)),
+      deleteProfile: Boolean(canDeleteProfile && profile.id.startsWith('qr_'))
+    });
+  };
+
+  const closeDeleteDialog = () => {
+    if (deleting) return;
+    setDeleteDialog((previous) => ({ ...previous, open: false }));
+  };
+
+  const confirmRemove = async () => {
+    const account = deleteDialog.account;
+    if (!account) return;
     setDeleting(account.id);
     try {
-      await deleteSocks5Account(account.id);
-      showMessage(t('settings.socks5.accounts.messages.deleted'));
+      const response = await deleteSocks5Account(account.id, deleteDialog.deleteProfile ? { deleteProfile: true } : undefined);
+      setDeleteDialog((previous) => ({ ...previous, open: false }));
+      const deletedProfile = Boolean(response.data?.profileDeleted);
+      showMessage(t(deletedProfile ? 'settings.socks5.accounts.messages.deletedWithProfile' : 'settings.socks5.accounts.messages.deleted'));
       await load();
       onChanged?.();
     } catch (error) {
@@ -262,7 +302,7 @@ export default function Socks5Accounts({ showMessage, onChanged }) {
                       <Button size="small" disabled={loading || Boolean(deleting)} onClick={() => openEdit(account)}>
                         {t('common.edit')}
                       </Button>
-                      <Button size="small" color="error" disabled={Boolean(deleting)} onClick={() => remove(account)}>
+                      <Button size="small" color="error" disabled={Boolean(deleting)} onClick={() => openDeleteDialog(account)}>
                         {t('common.delete')}
                       </Button>
                     </Stack>
@@ -408,6 +448,63 @@ export default function Socks5Accounts({ showMessage, onChanged }) {
           </Button>
           <Button variant="contained" onClick={save} disabled={saving || Boolean(generating) || invalid}>
             {saving ? t('common.saving') : t('common.save')}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog open={deleteDialog.open} onClose={closeDeleteDialog} fullWidth maxWidth="xs">
+        <DialogTitle>{t('settings.socks5.accounts.deleteTitle')}</DialogTitle>
+        <DialogContent dividers>
+          <Stack spacing={1.5}>
+            <Typography variant="body2">
+              {t('settings.socks5.accounts.deleteConfirm', {
+                username: deleteDialog.account?.displayName || deleteDialog.account?.username || ''
+              })}
+            </Typography>
+            {deleteDialog.canDeleteProfile && deleteDialog.profile && (
+              <Box sx={{ p: 1.25, border: 1, borderColor: 'divider', borderRadius: 1.5, bgcolor: 'background.default' }}>
+                <FormControlLabel
+                  sx={{ alignItems: 'flex-start', m: 0 }}
+                  control={
+                    <Checkbox
+                      size="small"
+                      sx={{ pt: 0.25 }}
+                      checked={deleteDialog.deleteProfile}
+                      onChange={(event) => setDeleteDialog((previous) => ({ ...previous, deleteProfile: event.target.checked }))}
+                    />
+                  }
+                  label={
+                    <Stack spacing={0.25}>
+                      <Typography variant="body2" sx={{ fontWeight: 500 }}>
+                        {t('settings.socks5.accounts.deleteLinkedProfileLabel', {
+                          name: deleteDialog.profile.name || deleteDialog.profile.id,
+                          id: deleteDialog.profile.id
+                        })}
+                      </Typography>
+                      <Typography variant="caption" color="text.secondary">
+                        {t('settings.socks5.accounts.deleteLinkedProfileHelper')}
+                      </Typography>
+                    </Stack>
+                  }
+                />
+              </Box>
+            )}
+            {deleteDialog.profileReferencedElsewhere && deleteDialog.profile && (
+              <Typography variant="caption" color="text.secondary">
+                {t('settings.socks5.accounts.linkedProfileKeptHint', {
+                  name: deleteDialog.profile.name || deleteDialog.profile.id,
+                  id: deleteDialog.profile.id
+                })}
+              </Typography>
+            )}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={closeDeleteDialog} disabled={Boolean(deleting)}>
+            {t('common.cancel')}
+          </Button>
+          <Button variant="contained" color="error" onClick={confirmRemove} disabled={Boolean(deleting)}>
+            {deleting ? t('settings.socks5.accounts.deleting') : t('common.delete')}
           </Button>
         </DialogActions>
       </Dialog>

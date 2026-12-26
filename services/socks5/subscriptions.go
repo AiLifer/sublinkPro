@@ -75,6 +75,7 @@ func MaterializeSubscriptionNodes(base Config, listenerIDs, accountIDs []string,
 	}
 
 	result := make([]MaterializedNode, 0, len(listeners)*len(filteredAccounts))
+	var skippedErrs []error
 	for _, spec := range listeners {
 		if !spec.Enabled || !IsMihomoInboundProtocol(spec.Protocol) {
 			continue
@@ -86,9 +87,16 @@ func MaterializeSubscriptionNodes(base Config, listenerIDs, accountIDs []string,
 		}
 		nodes, matErr := MaterializeListenerNodes(base, spec, filteredAccounts, profiles, nameTemplate)
 		if matErr != nil {
-			return nil, matErr
+			skippedErrs = append(skippedErrs, fmt.Errorf("listener %q: %w", spec.ID, matErr))
+			continue
 		}
 		result = append(result, nodes...)
+	}
+	if len(result) == 0 && len(skippedErrs) > 0 {
+		return nil, errors.Join(skippedErrs...)
+	}
+	if len(skippedErrs) > 0 {
+		utils.Warn("网关订阅展开跳过部分不可导出监听入口: %v", errors.Join(skippedErrs...))
 	}
 	return deduplicateMaterializedNames(result), nil
 }

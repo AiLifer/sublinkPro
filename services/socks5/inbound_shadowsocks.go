@@ -42,6 +42,8 @@ func (s *shadowsocksInboundHandler) Meta() InboundProtocolMeta {
 		SupportsMultiUser: true,
 		SupportsExport:    true,
 		RequiresCert:      false,
+		SupportsUDP:       true,
+		UDPMode:           UDPModeNative,
 		Badge:             "ss2022",
 	}
 }
@@ -51,6 +53,13 @@ func (s *shadowsocksInboundHandler) Transports(opts ListenerProtocolOptions) []T
 		return []TransportProtocol{TransportTCP}
 	}
 	return []TransportProtocol{TransportTCP, TransportUDP}
+}
+
+func (s *shadowsocksInboundHandler) SupportsUDP(opts ListenerProtocolOptions) (bool, string) {
+	if opts.UDPEnabled != nil && !*opts.UDPEnabled {
+		return false, UDPModeNone
+	}
+	return true, UDPModeNative
 }
 
 func isSS2022Cipher(cipher string) (int, bool) {
@@ -63,15 +72,20 @@ func isSSAEADCipher(cipher string) bool {
 	return ok
 }
 
-func validateBase64KeyLength(encoded string, expectedBytes int) error {
+func canonicalizeBase64Key(encoded string, expectedBytes int) (string, error) {
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
 	if err != nil {
-		return fmt.Errorf("invalid base64 key: %w", err)
+		return "", fmt.Errorf("invalid base64 key: %w", err)
 	}
 	if len(raw) != expectedBytes {
-		return fmt.Errorf("SS-2022 key must decode to exactly %d bytes", expectedBytes)
+		return "", fmt.Errorf("SS-2022 key must decode to exactly %d bytes", expectedBytes)
 	}
-	return nil
+	return base64.StdEncoding.EncodeToString(raw), nil
+}
+
+func validateBase64KeyLength(encoded string, expectedBytes int) error {
+	_, err := canonicalizeBase64Key(encoded, expectedBytes)
+	return err
 }
 
 func (s *shadowsocksInboundHandler) NormalizeOptions(input ListenerProtocolOptions, existing *ListenerProtocolOptions) (ListenerProtocolOptions, error) {
@@ -107,8 +121,12 @@ func (s *shadowsocksInboundHandler) NormalizeOptions(input ListenerProtocolOptio
 			if err != nil {
 				return out, err
 			}
-		} else if err := validateBase64KeyLength(serverPass, keyBytes); err != nil {
-			return out, fmt.Errorf("invalid Shadowsocks server PSK for %s: %w", cipher, err)
+		} else {
+			canonical, err := canonicalizeBase64Key(serverPass, keyBytes)
+			if err != nil {
+				return out, fmt.Errorf("invalid Shadowsocks server PSK for %s: %w", cipher, err)
+			}
+			serverPass = canonical
 		}
 		out.ServerPassword = serverPass
 	}
@@ -152,10 +170,11 @@ func accountSSUserKey(cipher string, account Account) (string, error) {
 		if keyBytes == 32 {
 			key = account.SS2022Key256
 		}
-		if err := validateBase64KeyLength(key, keyBytes); err != nil {
+		canonical, err := canonicalizeBase64Key(key, keyBytes)
+		if err != nil {
 			return "", fmt.Errorf("account %q is missing a valid %d-byte SS-2022 key: %w", account.ID, keyBytes, err)
 		}
-		return key, nil
+		return canonical, nil
 	}
 	if strings.TrimSpace(account.Password) == "" {
 		return "", fmt.Errorf("account %q password is empty", account.ID)

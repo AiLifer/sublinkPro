@@ -473,3 +473,176 @@ func TestManagerHotReloadsWildcardListenerWithoutAddressInUse(t *testing.T) {
 		t.Fatalf("switch loopback -> wildcard failed: %v", err)
 	}
 }
+
+func TestManagerRenameListenerPreservesRuntimeInPlaceAndActiveConnections(t *testing.T) {
+	setupSocks5SettingsDB(t)
+	node := models.Node{ID: 77, Name: "rename-node", Link: "ss://YWVzLTI1Ni1nY206cGFzcw==@203.0.113.77:443#rename-node", LinkHash: "h77"}
+	previousNodes := listCandidateNodesFunc
+	listCandidateNodesFunc = func(Config) ([]models.Node, error) { return []models.Node{node}, nil }
+	t.Cleanup(func() { listCandidateNodesFunc = previousNodes })
+
+	port := freePort(t)
+	base, err := SaveConfig(Config{
+		Enabled: true, ListenAddress: "127.0.0.1", Port: port, RequireAuth: false, Selection: "best",
+		StickySessionEnabled: true, StickySessionMode: "client_ip", StickySessionTTLSeconds: 600,
+	})
+	if err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	reqAuthFalse := false
+	if _, err := SaveListeners(base, []ListenerSpec{{
+		ID: "legacy_old", Protocol: ProtocolSOCKS5, Enabled: true,
+		ListenAddress: "127.0.0.1", Port: port, DefaultProfileID: defaultProfileID, RequireAuth: &reqAuthFalse,
+	}}); err != nil {
+		t.Fatalf("SaveListeners: %v", err)
+	}
+
+	manager := &Manager{}
+	t.Cleanup(manager.Stop)
+	if err := manager.Apply(base); err != nil {
+		t.Fatalf("initial Apply: %v", err)
+	}
+	runtimes := manager.runtimeSnapshot()
+	if len(runtimes) != 1 || runtimes[0].currentID() != "legacy_old" {
+		t.Fatalf("expected 1 running legacy_old listener, got %+v", runtimes)
+	}
+	origRuntime := runtimes[0]
+
+	// Seed active session, stats, node runtime metrics, health state, and sticky lease.
+	session, _, ok := origRuntime.server.registry.registerWithAddress(context.Background(), nil, "198.51.100.10")
+	if !ok {
+		t.Fatalf("register active session failed")
+	}
+	session.UploadBytes.Add(128)
+	session.DownloadBytes.Add(256)
+	origRuntime.server.registry.recordSuccess()
+	done := origRuntime.server.router.runtime.start(node)
+	defer done()
+	origRuntime.server.router.health.recordProbeSuccess(node, 42)
+	origRuntime.server.router.sticky.bind("client_ip:198.51.100.10", node, time.Minute)
+
+	previousListeners, err := LoadListeners(base)
+	if err != nil {
+		t.Fatalf("LoadListeners: %v", err)
+	}
+	updated, err := UpdateListener(base, "legacy_old", ListenerSpec{
+		ID: "renamed_new", Protocol: ProtocolSOCKS5, Enabled: true,
+		ListenAddress: "127.0.0.1", Port: port, DefaultProfileID: defaultProfileID, RequireAuth: &reqAuthFalse,
+	})
+	if err != nil || updated.ID != "renamed_new" {
+		t.Fatalf("UpdateListener rename failed: updated=%+v err=%v", updated, err)
+	}
+	if err := manager.ApplyListenerChangeWithRename(base, previousListeners, "legacy_old", "renamed_new", nil); err != nil {
+		t.Fatalf("ApplyListenerChangeWithRename: %v", err)
+	}
+
+	afterRuntimes := manager.runtimeSnapshot()
+	if len(afterRuntimes) != 1 || afterRuntimes[0] != origRuntime {
+		t.Fatalf("expected pure rename to reuse listener runtime in place")
+	}
+	if afterRuntimes[0].currentID() != "renamed_new" {
+		t.Fatalf("expected runtime currentID=renamed_new, got %q", afterRuntimes[0].currentID())
+	}
+
+	conns := manager.Connections()
+	if len(conns) != 1 || conns[0].ListenerID != "renamed_new" || conns[0].UploadBytes != 128 || conns[0].DownloadBytes != 256 {
+		t.Fatalf("expected active connection listenerId migrated in place, got %+v", conns)
+	}
+
+	if _, err := manager.RoutingSnapshot(RoutingSnapshotQuery{ListenerID: "legacy_old", ProfileID: defaultProfileID}); !errors.Is(err, ErrListenerNotRunning) {
+		t.Fatalf("expected old listener ID to report ErrListenerNotRunning, got %v", err)
+	}
+	routingSnap, err := manager.RoutingSnapshot(RoutingSnapshotQuery{ListenerID: "renamed_new", ProfileID: defaultProfileID})
+	if err != nil || len(routingSnap.Items) != 1 || routingSnap.Items[0].HealthListenerID != "renamed_new" || routingSnap.Items[0].SuccessfulConnections != 1 || routingSnap.Items[0].LatencyMs != 42 {
+		t.Fatalf("unexpected routing snapshot after in-place rename: err=%v snap=%+v", err, routingSnap)
+	}
+
+	healthSnap := manager.HealthSnapshot()
+	if len(healthSnap.Nodes) != 1 || healthSnap.Nodes[0].ListenerID != "renamed_new" {
+		t.Fatalf("unexpected health snapshot after in-place rename: %+v", healthSnap)
+	}
+
+	statuses := manager.ListenerStatuses()
+	if len(statuses) != 1 || statuses[0].ID != "renamed_new" || !statuses[0].Running {
+		t.Fatalf("unexpected listener statuses after in-place rename: %+v", statuses)
+	}
+}
+
+func TestManagerRenameListenerWithProtocolSwitchMigratesStateOnSamePort(t *testing.T) {
+	setupSocks5SettingsDB(t)
+	t.Setenv("SUBLINK_API_ENCRYPTION_KEY", "socks5-rename-test-key-0123456789abcdef0123")
+	node := models.Node{ID: 88, Name: "switch-node", Link: "ss://YWVzLTI1Ni1nY206cGFzcw==@203.0.113.88:443#switch-node", LinkHash: "h88"}
+	previousNodes := listCandidateNodesFunc
+	listCandidateNodesFunc = func(Config) ([]models.Node, error) { return []models.Node{node}, nil }
+	t.Cleanup(func() { listCandidateNodesFunc = previousNodes })
+
+	port := freePort(t)
+	base, err := SaveConfig(Config{
+		Enabled: true, ListenAddress: "127.0.0.1", Port: freePort(t), RequireAuth: false,
+		Selection: "best", PublicHost: "relay.example.com",
+		StickySessionEnabled: true, StickySessionMode: "client_ip", StickySessionTTLSeconds: 600,
+	})
+	if err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	if _, err := CreateAccount(base, Account{ID: "u1", Username: "u1", ProfileID: defaultProfileID, Enabled: true}); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	if _, err := SaveListeners(base, []ListenerSpec{{
+		ID: "ss_old", Protocol: ProtocolShadowsocks, Enabled: true,
+		ListenAddress: "127.0.0.1", Port: port, DefaultProfileID: defaultProfileID,
+	}}); err != nil {
+		t.Fatalf("SaveListeners: %v", err)
+	}
+
+	manager := &Manager{}
+	t.Cleanup(manager.Stop)
+	if err := manager.Apply(base); err != nil {
+		t.Fatalf("initial Apply: %v", err)
+	}
+	origRuntime := manager.runtimeSnapshot()[0]
+	session, _, ok := origRuntime.server.registry.registerWithAddress(context.Background(), nil, "198.51.100.20")
+	if !ok {
+		t.Fatalf("register session failed")
+	}
+	session.UploadBytes.Add(512)
+	session.DownloadBytes.Add(1024)
+	origRuntime.server.registry.recordSuccess()
+	origRuntime.server.registry.remove(session.ID)
+	finish := origRuntime.server.router.runtime.start(node)
+	finish()
+	origRuntime.server.router.health.recordProbeSuccess(node, 65)
+	origRuntime.server.router.sticky.bind("client_ip:198.51.100.20", node, time.Minute)
+
+	previousListeners, err := LoadListeners(base)
+	if err != nil {
+		t.Fatalf("LoadListeners: %v", err)
+	}
+	updated, err := UpdateListener(base, "ss_old", ListenerSpec{
+		ID: "vless_new", Protocol: ProtocolVLESSWS, Enabled: true,
+		ListenAddress: "127.0.0.1", Port: port, DefaultProfileID: defaultProfileID,
+		ProtocolOptions: ListenerProtocolOptions{Transport: "ws", TLSMode: "self_signed", TLSSNI: "relay.example.com"},
+	})
+	if err != nil || updated.ID != "vless_new" || updated.Protocol != ProtocolVLESSWS {
+		t.Fatalf("UpdateListener rename+protocol failed: updated=%+v err=%v", updated, err)
+	}
+	if err := manager.ApplyListenerChangeWithRename(base, previousListeners, "ss_old", "vless_new", nil); err != nil {
+		t.Fatalf("ApplyListenerChangeWithRename same-port protocol switch failed: %v", err)
+	}
+
+	afterRuntimes := manager.runtimeSnapshot()
+	if len(afterRuntimes) != 1 || afterRuntimes[0].currentID() != "vless_new" || afterRuntimes[0].spec.Protocol != ProtocolVLESSWS {
+		t.Fatalf("expected running vless_ws runtime under vless_new, got %+v", afterRuntimes)
+	}
+	gwStats := manager.GatewaySnapshot()
+	if gwStats.TotalConnections != 1 || gwStats.SuccessfulConnections != 1 || gwStats.UploadBytes != 512 || gwStats.DownloadBytes != 1024 {
+		t.Fatalf("expected cumulative gateway stats migrated, got %+v", gwStats)
+	}
+	routingSnap, err := manager.RoutingSnapshot(RoutingSnapshotQuery{ListenerID: "vless_new", ProfileID: defaultProfileID})
+	if err != nil || len(routingSnap.Items) != 1 || routingSnap.Items[0].HealthListenerID != "vless_new" || routingSnap.Items[0].SuccessfulConnections != 1 || routingSnap.Items[0].LatencyMs != 65 {
+		t.Fatalf("expected node routing/health state migrated to vless_new, err=%v snap=%+v", err, routingSnap)
+	}
+	if _, promoted := afterRuntimes[0].server.router.sticky.promote("client_ip:198.51.100.20", []models.Node{node}); !promoted {
+		t.Fatalf("expected sticky lease to be migrated to vless_new")
+	}
+}

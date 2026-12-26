@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"net/netip"
 	"reflect"
 	"sort"
 	"strconv"
@@ -545,6 +546,7 @@ type DialFunc func(ctx context.Context, node models.Node, host string, port uint
 type Server struct {
 	protocol         string
 	cfg              Config
+	idMu             sync.RWMutex
 	listenerID       string
 	defaultProfileID string
 	dial             DialFunc
@@ -563,6 +565,52 @@ type Server struct {
 	closing          bool
 	closeOnce        sync.Once
 	closed           chan struct{}
+}
+
+func (s *Server) currentListenerID() string {
+	if s == nil {
+		return ""
+	}
+	s.idMu.RLock()
+	id := s.listenerID
+	s.idMu.RUnlock()
+	return id
+}
+
+func (s *Server) renameListenerID(listenerID string) {
+	if s == nil {
+		return
+	}
+	normalized := strings.TrimSpace(listenerID)
+	s.idMu.Lock()
+	s.listenerID = normalized
+	s.idMu.Unlock()
+	if s.registry != nil {
+		s.registry.renameListenerID(normalized)
+	}
+}
+
+func (s *Server) migrateRuntimeStateFrom(src *Server) {
+	if s == nil || src == nil || s == src {
+		return
+	}
+	if s.registry != nil && src.registry != nil {
+		s.registry.copyCumulativeStatsFrom(src.registry)
+	}
+	if s.router != nil && src.router != nil {
+		s.router.health.copyFrom(src.router.health)
+		s.router.dialerHealth.copyFrom(src.router.dialerHealth)
+		s.router.runtime.copyFrom(src.router.runtime)
+		s.router.sticky.copyFrom(src.router.sticky)
+	}
+	src.healthSweep.mu.Lock()
+	lastSweepAt := src.healthSweep.lastSweepAt
+	src.healthSweep.mu.Unlock()
+	if !lastSweepAt.IsZero() {
+		s.healthSweep.mu.Lock()
+		s.healthSweep.lastSweepAt = lastSweepAt
+		s.healthSweep.mu.Unlock()
+	}
 }
 
 func NewServer(cfg Config, dial DialFunc) (*Server, error) {
@@ -782,11 +830,12 @@ func (s *Server) dialTarget(ctx context.Context, session *connectionInfo, identi
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
+		healthKey := health.nodeKey(node)
 		dialCtx, cancel := context.WithTimeout(ctx, time.Duration(routingCfg.DialTimeoutSeconds)*time.Second)
 		upstream, dialErr := s.dial(dialCtx, node, host, port)
 		cancel()
 		if dialErr == nil && upstream != nil {
-			health.recordSuccess(node)
+			health.recordSuccessForKey(healthKey, node)
 			release := s.router.runtime.start(node)
 			s.router.sticky.bind(affinityKey, node, time.Duration(routingCfg.StickySessionTTLSeconds)*time.Second)
 			session.setUpstream(upstream, node)
@@ -796,7 +845,7 @@ func (s *Server) dialTarget(ctx context.Context, session *connectionInfo, identi
 			dialErr = errors.New("outbound returned no connection")
 		}
 		s.router.runtime.recordFailure(node)
-		health.recordFailureReason(node, time.Duration(routingCfg.FailureCooldownSeconds)*time.Second, s.sanitizeProbeError(node, dialErr))
+		health.recordFailureReasonForKey(healthKey, node, time.Duration(routingCfg.FailureCooldownSeconds)*time.Second, s.sanitizeProbeError(node, dialErr))
 	}
 	s.router.sticky.remove(affinityKey)
 	return nil, nil, errors.New("no outbound node could connect")
@@ -829,23 +878,28 @@ func (s *Server) dialPacketTarget(ctx context.Context, session *connectionInfo, 
 			defer finish()
 		}
 	}
-	nodes, err := s.router.candidatesForScope(routingCfg, affinityKey, profile.ID)
+	nodes, err := s.router.candidatesForScopeUnlimited(routingCfg, affinityKey, profile.ID)
 	if err != nil {
 		return nil, nil, err
 	}
 	ctx = context.WithValue(ctx, inboundProtocolKey{}, protocol)
 	ctx = context.WithValue(ctx, respectNodeDialerKey{}, routingCfg.RespectNodeDialer)
 	health := s.router.healthFor(routingCfg.RespectNodeDialer)
-	meta := &constant.Metadata{NetWork: constant.UDP, Type: inboundConstantType(protocol), Host: host, DstPort: port}
+	meta := newTargetMetadata(constant.UDP, inboundConstantType(protocol), host, port)
+	attempts := 0
 	for _, node := range nodes {
+		if routingCfg.MaxAttempts > 0 && attempts >= routingCfg.MaxAttempts {
+			break
+		}
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
+		healthKey := health.nodeKey(node)
 		dialCtx, cancel := context.WithTimeout(ctx, time.Duration(routingCfg.DialTimeoutSeconds)*time.Second)
 		pc, dialErr := s.packetDial(dialCtx, node, meta)
 		cancel()
 		if dialErr == nil && pc != nil {
-			health.recordSuccess(node)
+			health.recordSuccessForKey(healthKey, node)
 			release := s.router.runtime.start(node)
 			s.router.sticky.bind(affinityKey, node, time.Duration(routingCfg.StickySessionTTLSeconds)*time.Second)
 			session.mu.Lock()
@@ -856,14 +910,15 @@ func (s *Server) dialPacketTarget(ctx context.Context, session *connectionInfo, 
 			return pc, release, nil
 		}
 		if errors.Is(dialErr, errOutboundUDPNotSupported) {
-			// Capability mismatch is not a node outage; keep TCP health and cooldown unaffected.
+			// Capability mismatch is not a node outage and does not consume UDP retry budget.
 			continue
 		}
+		attempts++
 		if dialErr == nil {
 			dialErr = errors.New("outbound returned no UDP packet connection")
 		}
 		s.router.runtime.recordFailure(node)
-		health.recordFailureReason(node, time.Duration(routingCfg.FailureCooldownSeconds)*time.Second, s.sanitizeProbeError(node, dialErr))
+		health.recordFailureReasonForKey(healthKey, node, time.Duration(routingCfg.FailureCooldownSeconds)*time.Second, s.sanitizeProbeError(node, dialErr))
 	}
 	s.router.sticky.remove(affinityKey)
 	return nil, nil, errors.New("no outbound node could connect UDP")
@@ -1021,12 +1076,20 @@ func inboundConstantType(protocol string) constant.Type {
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
 	case ProtocolHTTP:
 		return constant.HTTP
-	case ProtocolVLESS:
+	case ProtocolVLESS, ProtocolVLESSWS:
 		return constant.VLESS
 	case ProtocolShadowsocks:
 		return constant.SHADOWSOCKS
 	case ProtocolHysteria2:
 		return constant.HYSTERIA2
+	case ProtocolTrojan:
+		return constant.TROJAN
+	case ProtocolVMess:
+		return constant.VMESS
+	case ProtocolTUIC:
+		return constant.TUIC
+	case ProtocolAnyTLS:
+		return constant.ANYTLS
 	default:
 		return constant.SOCKS5
 	}
@@ -1039,13 +1102,28 @@ func (s *Server) poolForContext(ctx context.Context) *adapterPool {
 	return s.pool
 }
 
+func newTargetMetadata(network constant.NetWork, inboundType constant.Type, host string, port uint16) *constant.Metadata {
+	trimmed := strings.TrimSpace(strings.Trim(host, "[]"))
+	meta := &constant.Metadata{
+		NetWork: network,
+		Type:    inboundType,
+		DstPort: port,
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		meta.DstIP = addr.Unmap()
+	} else {
+		meta.Host = trimmed
+	}
+	return meta
+}
+
 func (s *Server) dialWithPool(ctx context.Context, node models.Node, host string, port uint16) (net.Conn, error) {
 	adapter, lease, err := s.poolForContext(ctx).acquire(node)
 	if err != nil {
 		return nil, err
 	}
 	protocol, _ := ctx.Value(inboundProtocolKey{}).(string)
-	conn, err := adapter.DialContext(ctx, &constant.Metadata{NetWork: constant.TCP, Type: inboundConstantType(protocol), Host: host, DstPort: port})
+	conn, err := adapter.DialContext(ctx, newTargetMetadata(constant.TCP, inboundConstantType(protocol), host, port))
 	if err != nil {
 		lease.release(true)
 		return nil, err
@@ -1118,19 +1196,32 @@ func isLoopbackListenAddress(address string) bool {
 
 // Manager owns the optional long-lived listeners (both legacy TCP and mihomo encrypted inbounds).
 type listenerRuntime struct {
-	spec     ListenerSpec
-	cfg      Config
-	listener net.Listener
-	inbound  constant.InboundListener
-	tunnel   *gatewayTunnel
-	accounts []Account
-	ctx      context.Context
-	cancel   context.CancelFunc
-	server   *Server
+	spec      ListenerSpec
+	cfg       Config
+	listener  net.Listener
+	inbound   constant.InboundListener
+	tunnel    *gatewayTunnel
+	accounts  []Account
+	ctx       context.Context
+	cancel    context.CancelFunc
+	server    *Server
+	closeOnce sync.Once
 }
 
 func (r *listenerRuntime) isRunning() bool {
 	return r != nil && (r.listener != nil || r.inbound != nil)
+}
+
+func (r *listenerRuntime) currentID() string {
+	if r == nil {
+		return ""
+	}
+	if r.server != nil {
+		if id := r.server.currentListenerID(); id != "" {
+			return id
+		}
+	}
+	return r.spec.ID
 }
 
 func (r *listenerRuntime) boundAddress() string {
@@ -1268,6 +1359,12 @@ func collectSelfLoopEndpoints(base Config, listeners []ListenerSpec) []string {
 }
 
 func (m *Manager) Apply(cfg Config) error {
+	return m.ApplyWithRenames(cfg, nil)
+}
+
+// ApplyWithRenames loads saved listeners and applies them while migrating runtime state
+// for any listeners listed in renames (newID -> oldID).
+func (m *Manager) ApplyWithRenames(cfg Config, renames map[string]string) error {
 	normalized, err := normalizeGatewayConfig(cfg, true)
 	if err != nil {
 		return err
@@ -1276,10 +1373,16 @@ func (m *Manager) Apply(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return m.ApplyListeners(normalized, listeners)
+	return m.ApplyListenersWithRenames(normalized, listeners, renames)
 }
 
 func (m *Manager) ApplyListeners(cfg Config, listeners []ListenerSpec) error {
+	return m.ApplyListenersWithRenames(cfg, listeners, nil)
+}
+
+// ApplyListenersWithRenames reconciles running listeners with listeners and preserves or
+// migrates runtime state for entries mapped in renames (newID -> oldID).
+func (m *Manager) ApplyListenersWithRenames(cfg Config, listeners []ListenerSpec, renames map[string]string) error {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
@@ -1304,10 +1407,17 @@ func (m *Manager) ApplyListeners(cfg Config, listeners []ListenerSpec) error {
 	packetDial := m.packetDial
 	m.mu.Unlock()
 
+	type pendingRuntimeRename struct {
+		runtime *listenerRuntime
+		spec    ListenerSpec
+	}
+
 	prepared := make(map[string]*listenerRuntime)
+	reused := make(map[*listenerRuntime]struct{})
 	displaced := make(map[string]*listenerRuntime)
+	pendingRenames := make([]pendingRuntimeRename, 0)
 	rollback := func() {
-		closeNewListenerRuntimes(prepared, old)
+		closeNewListenerRuntimes(prepared, reused)
 		for id, runtime := range displaced {
 			m.restoreRuntime(id, runtime, dial, packetDial)
 		}
@@ -1324,10 +1434,23 @@ func (m *Manager) ApplyListeners(cfg Config, listeners []ListenerSpec) error {
 			}
 			listenerCfg.SelfLoopEndpoints = append([]string{}, normalized.SelfLoopEndpoints...)
 
+			sourceID := spec.ID
+			if oldID, ok := renames[spec.ID]; ok {
+				if normalizedOld := strings.ToLower(strings.TrimSpace(oldID)); normalizedOld != "" {
+					sourceID = normalizedOld
+				}
+			}
+			existing := old[sourceID]
+			renamed := sourceID != spec.ID
+
 			if handler, isMihomo := getInboundProtocol(spec.Protocol); isMihomo {
 				eligible := resolveListenerAccounts(spec, allAccounts)
-				if existing := old[spec.ID]; existing != nil && existing.inbound != nil && configsEqual(existing.cfg, listenerCfg) && listenerSpecsEqual(existing.spec, spec) && reflect.DeepEqual(existing.accounts, eligible) {
+				if existing != nil && existing.inbound != nil && configsEqual(existing.cfg, listenerCfg) && listenerSpecsEqualIgnoringID(existing.spec, spec) && reflect.DeepEqual(existing.accounts, eligible) {
 					prepared[spec.ID] = existing
+					reused[existing] = struct{}{}
+					if existing.spec.ID != spec.ID {
+						pendingRenames = append(pendingRenames, pendingRuntimeRename{runtime: existing, spec: spec})
+					}
 					continue
 				}
 				server, serverErr := newServerForListener(listenerCfg, dial, spec.ID, spec.DefaultProfileID, spec.Protocol)
@@ -1337,6 +1460,9 @@ func (m *Manager) ApplyListeners(cfg Config, listeners []ListenerSpec) error {
 				}
 				if packetDial != nil {
 					server.packetDial = packetDial
+				}
+				if renamed && existing != nil && existing.server != nil {
+					server.migrateRuntimeStateFrom(existing.server)
 				}
 				inboundListener, buildErr := handler.BuildListener(spec, allAccounts)
 				if buildErr != nil {
@@ -1348,11 +1474,10 @@ func (m *Manager) ApplyListeners(cfg Config, listeners []ListenerSpec) error {
 				tunnel := newGatewayTunnel(ctx, server, spec)
 				listenErr := inboundListener.Listen(tunnel)
 				if listenErr != nil {
-					existing := old[spec.ID]
-					if existing != nil && existing.isRunning() {
-						displaced[spec.ID] = existing
+					if listenerConflictsWithEndpoint(existing, spec) {
+						displaced[sourceID] = existing
 						m.mu.Lock()
-						delete(m.listeners, spec.ID)
+						delete(m.listeners, sourceID)
 						m.mu.Unlock()
 						closeListenerRuntime(existing)
 						listenErr = inboundListener.Listen(tunnel)
@@ -1360,7 +1485,7 @@ func (m *Manager) ApplyListeners(cfg Config, listeners []ListenerSpec) error {
 				}
 				if listenErr != nil {
 					cancel()
-					_ = inboundListener.Close()
+					safeCloseInbound(inboundListener)
 					server.Close()
 					rollback()
 					return fmt.Errorf("listen %s %s: %w", spec.Protocol, spec.ID, listenErr)
@@ -1374,8 +1499,12 @@ func (m *Manager) ApplyListeners(cfg Config, listeners []ListenerSpec) error {
 			}
 
 			endpoint := net.JoinHostPort(spec.ListenAddress, strconv.Itoa(spec.Port))
-			if existing := old[spec.ID]; listenerMatchesEndpoint(existing, spec) && configsEqual(existing.cfg, listenerCfg) && listenerSpecsEqual(existing.spec, spec) {
+			if existing != nil && listenerMatchesEndpoint(existing, spec) && configsEqual(existing.cfg, listenerCfg) && listenerSpecsEqualIgnoringID(existing.spec, spec) {
 				prepared[spec.ID] = existing
+				reused[existing] = struct{}{}
+				if existing.spec.ID != spec.ID {
+					pendingRenames = append(pendingRenames, pendingRuntimeRename{runtime: existing, spec: spec})
+				}
 				continue
 			}
 			server, serverErr := newServerForListener(listenerCfg, dial, spec.ID, spec.DefaultProfileID, spec.Protocol)
@@ -1383,14 +1512,16 @@ func (m *Manager) ApplyListeners(cfg Config, listeners []ListenerSpec) error {
 				rollback()
 				return serverErr
 			}
+			if renamed && existing != nil && existing.server != nil {
+				server.migrateRuntimeStateFrom(existing.server)
+			}
 			var listenConfig net.ListenConfig
 			listener, listenErr := listenConfig.Listen(context.Background(), "tcp", endpoint)
 			if listenErr != nil {
-				existing := old[spec.ID]
 				if listenerConflictsWithEndpoint(existing, spec) {
-					displaced[spec.ID] = existing
+					displaced[sourceID] = existing
 					m.mu.Lock()
-					delete(m.listeners, spec.ID)
+					delete(m.listeners, sourceID)
 					m.mu.Unlock()
 					closeListenerRuntime(existing)
 					listener, listenErr = listenConfig.Listen(context.Background(), "tcp", endpoint)
@@ -1407,22 +1538,28 @@ func (m *Manager) ApplyListeners(cfg Config, listeners []ListenerSpec) error {
 	}
 
 	m.mu.Lock()
+	for _, rename := range pendingRenames {
+		rename.runtime.spec = rename.spec
+		if rename.runtime.server != nil {
+			rename.runtime.server.renameListenerID(rename.spec.ID)
+		}
+	}
 	m.cfg = normalized
 	m.specs = append([]ListenerSpec{}, normalizedListeners...)
 	m.listeners = prepared
 	m.mu.Unlock()
 
-	for id, runtime := range old {
-		if prepared[id] == runtime {
+	for _, runtime := range old {
+		if _, kept := reused[runtime]; kept {
 			continue
 		}
 		closeListenerRuntime(runtime)
 	}
-	for id, runtime := range prepared {
-		if old[id] == runtime || runtime.listener == nil {
+	for _, runtime := range prepared {
+		if _, kept := reused[runtime]; kept || runtime.listener == nil {
 			continue
 		}
-		go m.serveRuntime(id, runtime)
+		go m.serveRuntime(runtime)
 	}
 	return nil
 }
@@ -1431,7 +1568,9 @@ func configsEqual(a, b Config) bool {
 	return reflect.DeepEqual(a, b)
 }
 
-func listenerSpecsEqual(a, b ListenerSpec) bool {
+func listenerSpecsEqualIgnoringID(a, b ListenerSpec) bool {
+	a.ID = ""
+	b.ID = ""
 	return reflect.DeepEqual(a, b)
 }
 
@@ -1570,6 +1709,9 @@ func (m *Manager) restoreRuntime(id string, previous *listenerRuntime, dial Dial
 	if err != nil {
 		return
 	}
+	if previous.server != nil {
+		server.migrateRuntimeStateFrom(previous.server)
+	}
 	if packetDial != nil {
 		server.packetDial = packetDial
 	}
@@ -1583,7 +1725,7 @@ func (m *Manager) restoreRuntime(id string, previous *listenerRuntime, dial Dial
 		tunnel := newGatewayTunnel(ctx, server, previous.spec)
 		if listenErr := inboundListener.Listen(tunnel); listenErr != nil {
 			cancel()
-			_ = inboundListener.Close()
+			safeCloseInbound(inboundListener)
 			server.Close()
 			return
 		}
@@ -1615,28 +1757,38 @@ func (m *Manager) restoreRuntime(id string, previous *listenerRuntime, dial Dial
 	}
 	m.listeners[id] = restored
 	m.mu.Unlock()
-	go m.serveRuntime(id, restored)
+	go m.serveRuntime(restored)
+}
+
+func safeCloseInbound(in constant.InboundListener) {
+	if in == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	_ = in.Close()
 }
 
 func closeListenerRuntime(runtime *listenerRuntime) {
 	if runtime == nil {
 		return
 	}
-	if runtime.cancel != nil {
-		runtime.cancel()
-	}
-	if runtime.tunnel != nil {
-		runtime.tunnel.Close()
-	}
-	if runtime.inbound != nil {
-		_ = runtime.inbound.Close()
-	}
-	if runtime.listener != nil {
-		_ = runtime.listener.Close()
-	}
-	if runtime.server != nil {
-		runtime.server.Close()
-	}
+	runtime.closeOnce.Do(func() {
+		if runtime.cancel != nil {
+			runtime.cancel()
+		}
+		if runtime.tunnel != nil {
+			runtime.tunnel.Close()
+		}
+		if runtime.inbound != nil {
+			safeCloseInbound(runtime.inbound)
+		}
+		if runtime.listener != nil {
+			_ = runtime.listener.Close()
+		}
+		if runtime.server != nil {
+			runtime.server.Close()
+		}
+	})
 }
 
 func closeListenerRuntimes(runtimes map[string]*listenerRuntime) {
@@ -1645,22 +1797,24 @@ func closeListenerRuntimes(runtimes map[string]*listenerRuntime) {
 	}
 }
 
-func closeNewListenerRuntimes(runtimes, old map[string]*listenerRuntime) {
-	for id, runtime := range runtimes {
-		if old[id] != runtime {
+func closeNewListenerRuntimes(runtimes map[string]*listenerRuntime, reused map[*listenerRuntime]struct{}) {
+	for _, runtime := range runtimes {
+		if _, kept := reused[runtime]; !kept {
 			closeListenerRuntime(runtime)
 		}
 	}
 }
 
-func (m *Manager) serveRuntime(id string, runtime *listenerRuntime) {
+func (m *Manager) serveRuntime(runtime *listenerRuntime) {
 	if serveErr := runtime.server.Serve(runtime.ctx, runtime.listener); serveErr != nil {
-		utils.Warn("SOCKS5 listener %s stopped: %v", id, serveErr)
+		utils.Warn("SOCKS5 listener %s stopped: %v", runtime.currentID(), serveErr)
 	}
 	runtime.server.Close()
 	m.mu.Lock()
-	if m.listeners[id] == runtime {
-		delete(m.listeners, id)
+	for id, current := range m.listeners {
+		if current == runtime {
+			delete(m.listeners, id)
+		}
 	}
 	m.mu.Unlock()
 }
@@ -1691,7 +1845,7 @@ func (m *Manager) runtimeSnapshot() []*listenerRuntime {
 		result = append(result, runtime)
 	}
 	m.mu.Unlock()
-	sort.Slice(result, func(i, j int) bool { return result[i].spec.ID < result[j].spec.ID })
+	sort.Slice(result, func(i, j int) bool { return result[i].currentID() < result[j].currentID() })
 	return result
 }
 
@@ -1724,6 +1878,7 @@ func (m *Manager) HealthSnapshot() HealthSnapshot {
 	for _, node := range health {
 		snapshot := node.state.snapshot(time.Now())
 		snapshot.ListenerID = node.listenerID
+		snapshot.DialerMode = node.dialerMode
 		nodes = append(nodes, snapshot)
 	}
 	sortHealthSnapshots(nodes)
@@ -1761,26 +1916,16 @@ func (m *Manager) ReloadAccounts() error {
 	if err != nil {
 		return err
 	}
-	hasEncrypted := false
+	runningEncrypted := false
 	for _, runtime := range m.runtimeSnapshot() {
 		if runtime.inbound != nil {
-			hasEncrypted = true
+			runningEncrypted = true
+			break
 		}
 	}
-	if hasEncrypted || base.Enabled {
-		listeners, loadErr := LoadListeners(base)
-		if loadErr == nil {
-			for _, spec := range listeners {
-				if spec.Enabled && IsMihomoInboundProtocol(spec.Protocol) {
-					hasEncrypted = true
-					break
-				}
-			}
-		}
-		if hasEncrypted && base.Enabled {
-			if err := m.Apply(base); err != nil {
-				return err
-			}
+	if runningEncrypted && base.Enabled {
+		if err := m.Apply(base); err != nil {
+			return err
 		}
 	}
 	for _, runtime := range m.runtimeSnapshot() {
@@ -1798,8 +1943,19 @@ func (m *Manager) ReloadRoutingProfiles() error {
 	if err != nil {
 		return err
 	}
+	listeners, loadErr := LoadListeners(base)
+	var selfEndpoints []string
+	if loadErr == nil {
+		selfEndpoints = collectSelfLoopEndpoints(base, listeners)
+	}
 	for _, runtime := range m.runtimeSnapshot() {
-		runtime.server.profiles.replace(base, profiles)
+		runtimeBase := base
+		if len(selfEndpoints) > 0 {
+			runtimeBase.SelfLoopEndpoints = append([]string{}, selfEndpoints...)
+		} else if len(runtime.cfg.SelfLoopEndpoints) > 0 {
+			runtimeBase.SelfLoopEndpoints = append([]string{}, runtime.cfg.SelfLoopEndpoints...)
+		}
+		runtime.server.profiles.replace(runtimeBase, profiles)
 	}
 	return nil
 }
@@ -1810,7 +1966,7 @@ func (m *Manager) monitoringServers(listenerID string) ([]*Server, error) {
 	runtimes := m.runtimeSnapshot()
 	servers := make([]*Server, 0, len(runtimes))
 	for _, runtime := range runtimes {
-		if listenerID == "" || listenerID == runtime.spec.ID {
+		if listenerID == "" || listenerID == runtime.currentID() {
 			servers = append(servers, runtime.server)
 		}
 	}
@@ -1931,11 +2087,14 @@ func (m *Manager) ListenerStatuses() []ListenerStatus {
 		if IsMihomoInboundProtocol(spec.Protocol) {
 			expandedCount = len(resolveListenerAccounts(spec, allAccounts))
 		}
+		supportsUDP, udpMode := listenerUDPCapability(spec)
 		status := ListenerStatus{
 			ListenerSpec:        SanitizeListenerSpec(spec),
 			EffectivePublicHost: pubHost,
 			EffectivePublicPort: pubPort,
 			Transports:          listenerTransports(spec),
+			SupportsUDP:         supportsUDP,
+			UDPMode:             udpMode,
 			ExpandedNodeCount:   expandedCount,
 		}
 		if runtime := runtimes[spec.ID]; runtime != nil && runtime.isRunning() {

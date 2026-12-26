@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -20,8 +19,6 @@ const (
 
 	maxQuickRelayNodes = 32
 )
-
-var quickRelayMu sync.Mutex
 
 // QuickRelayNewListener describes an optional encrypted listener to create on the fly
 // during a one-click relay provisioning flow.
@@ -70,8 +67,7 @@ func QuickCreateRelay(req QuickRelayRequest) (QuickRelayResult, error) {
 }
 
 func quickCreateRelayWithApply(req QuickRelayRequest, applyFn func(Config) error) (QuickRelayResult, error) {
-	quickRelayMu.Lock()
-	defer quickRelayMu.Unlock()
+	defer LockConfiguration()()
 
 	var result QuickRelayResult
 
@@ -97,6 +93,10 @@ func quickCreateRelayWithApply(req QuickRelayRequest, applyFn func(Config) error
 	}
 
 	// 2. Load current gateway state and capture raw snapshots for atomic rollback.
+	prevRaw, err := models.GetSettings([]string{settingRoutingProfiles, settingAccounts, settingListeners})
+	if err != nil {
+		return result, err
+	}
 	prevCfg, err := LoadConfig()
 	if err != nil {
 		return result, err
@@ -105,9 +105,9 @@ func quickCreateRelayWithApply(req QuickRelayRequest, applyFn func(Config) error
 	if err != nil {
 		return result, err
 	}
-	prevProfilesRaw, _ := models.GetSetting(settingRoutingProfiles)
-	prevAccountsRaw, _ := models.GetSetting(settingAccounts)
-	prevListenersRaw, _ := models.GetSetting(settingListeners)
+	prevProfilesRaw := prevRaw[settingRoutingProfiles]
+	prevAccountsRaw := prevRaw[settingAccounts]
+	prevListenersRaw := prevRaw[settingListeners]
 
 	rollback := func(cause error) (QuickRelayResult, error) {
 		var restoreErrs []error
@@ -169,7 +169,7 @@ func quickCreateRelayWithApply(req QuickRelayRequest, applyFn func(Config) error
 	if req.NewListener != nil {
 		proto, protoErr := normalizeInboundProtocol(req.NewListener.Protocol)
 		if protoErr != nil || !IsMihomoInboundProtocol(proto) {
-			return result, fmt.Errorf("new listener protocol %q must be an encrypted protocol (vless, shadowsocks, hysteria2)", req.NewListener.Protocol)
+			return result, fmt.Errorf("new listener protocol %q must be an encrypted protocol (vless, vless_ws, shadowsocks, hysteria2, trojan, vmess, tuic, anytls)", req.NewListener.Protocol)
 		}
 		if req.NewListener.Port < 1 || req.NewListener.Port > 65535 {
 			return result, errors.New("new listener port must be between 1 and 65535")
@@ -178,7 +178,7 @@ func quickCreateRelayWithApply(req QuickRelayRequest, applyFn func(Config) error
 		if listenAddr == "" {
 			listenAddr = "0.0.0.0"
 		}
-		newID, genErr := generateQuickRelayID(proto + "_")
+		newID, genErr := generateQuickRelayID("relay_")
 		if genErr != nil {
 			return result, genErr
 		}
@@ -339,7 +339,8 @@ func quickCreateRelayWithApply(req QuickRelayRequest, applyFn func(Config) error
 		createdAccountIDs = append(createdAccountIDs, acc.ID)
 	}
 
-	// Update existing scoped listeners so the new accounts are immediately authorized on them.
+	// Update existing scoped listeners so the new accounts are immediately authorized on them,
+	// and explicitly scope any brand-new listener created by this quick relay to the newly created accounts.
 	if len(selectedIDs) > 0 {
 		currentListeners, loadErr := LoadListeners(savedCfg)
 		if loadErr != nil {
@@ -350,7 +351,8 @@ func quickCreateRelayWithApply(req QuickRelayRequest, applyFn func(Config) error
 			if _, ok := selectedSet[spec.ID]; !ok {
 				continue
 			}
-			if len(spec.AllowedAccountIDs) == 0 {
+			isNewlyCreated := createdListenerPublic != nil && spec.ID == createdListenerPublic.ID
+			if !isNewlyCreated && len(spec.AllowedAccountIDs) == 0 {
 				continue
 			}
 			merged := append([]string{}, spec.AllowedAccountIDs...)
@@ -363,8 +365,12 @@ func quickCreateRelayWithApply(req QuickRelayRequest, applyFn func(Config) error
 			}
 			if changed {
 				spec.AllowedAccountIDs = merged
-				if _, uErr := UpdateListener(savedCfg, spec.ID, spec); uErr != nil {
+				updatedSpec, uErr := UpdateListener(savedCfg, spec.ID, spec)
+				if uErr != nil {
 					return rollback(uErr)
+				}
+				if isNewlyCreated {
+					createdListenerPublic = &updatedSpec
 				}
 			}
 		}

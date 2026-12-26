@@ -4,14 +4,14 @@
 
 # 代理网关
 
-代理网关不仅支持本地 SOCKS5、HTTP、Mixed 监听入口，还支持将当前 SublinkPro 实例作为**公网加密前置机**，提供 **VLESS Reality**、**Shadowsocks（SS-2022 / AEAD）**、**Hysteria2** 多协议入站监听，把客户端流量转发到 SublinkPro 中已有的代理节点（并可按需继承节点自带前置链）。
+代理网关不仅支持本地 SOCKS5、HTTP、Mixed 监听入口，还支持将当前 SublinkPro 实例作为**公网加密前置机**，提供 **VLESS Reality**、**VLESS TLS（WS / TCP）**、**Shadowsocks（SS-2022 / AEAD）**、**Hysteria2**、**Trojan**、**VMess**、**TUIC v5**、**AnyTLS** 共 8 种加密多协议入站监听，把客户端流量转发到 SublinkPro 中已有的代理节点（并可按需继承节点自带前置链）。
 
-- **监听入口**决定客户端连接哪个协议、地址和端口，以及在 Docker 映射场景下的公网发布地址/端口。
+- **监听入口**决定客户端连接哪个协议、地址和端口，以及在 Docker 映射场景下的公网发布地址/端口；编辑入口时可直接修改入口 ID，系统会自动同步关联的网关订阅并迁移运行时状态。
 - **路由策略**决定网关从哪些候选节点中选出口，以及是否启用粘性会话或尊重节点自带前置代理。
 - **独立账号 / 出口凭据**绑定路由策略并自动配齐强密码、UUID 与 SS-2022 密钥，**同一端口多用户自动路由分流**，并在导出时按「入口 × 账号」自动展开为多条客户端节点。
 - **订阅与分享**将多个加密入口与出口账号打包为独立的 `/c/gateway?token=...` 订阅链接，原生支持 Clash、Mihomo、Sing-box、V2Ray、Surge 等格式。
 
-## 公网前置机模式（VLESS Reality / Shadowsocks / Hysteria2）
+## 公网前置机模式（多协议加密入站）
 
 在 Docker 公网 VPS 上将 SublinkPro 作为前置中转机时，按以下 4 步即可完成部署：
 
@@ -21,9 +21,19 @@
    - 在 **访问认证 → 独立账号** 新建账号，设置 **节点显示名称**（如“日本住宅”、“美国解锁”）并绑定对应策略。系统会自动生成 UUID、密码与 SS-2022 128/256 密钥。
 3. **新增加密监听入口**：
    - 在 **监听入口** 点击 **新增监听入口**，选择公网加密协议，监听地址填 `0.0.0.0`：
-     - **VLESS Reality（TCP）**：免域名免证书，一键生成 X25519 密钥对和 Short ID，可与 Hysteria2 共用同一 UDP/TCP 端口号。
-     - **Shadowsocks（TCP + UDP）**：推荐使用 `2022-blake3-aes-128-gcm` 或 `2022-blake3-aes-256-gcm`，支持原生多用户与 UDP 转发。
-     - **Hysteria2（QUIC / UDP）**：支持一键生成自签证书（自动附带 `pinSHA256` 指纹）或粘贴自定义 PEM 证书，可选 Salamander 混淆与带宽限速。
+
+| 协议 | Docker 监听端口 | UDP 转发能力 | 适用场景与特点 |
+| --- | --- | --- | --- |
+| **VLESS Reality** (`vless`) | TCP | 支持（TCP 隧道） | 免域名免证书，一键生成 X25519 密钥与 Short ID，无需放行宿主机 UDP 端口 |
+| **VLESS TLS（WS / TCP）** (`vless_ws`) | TCP | 支持（TCP/TLS 隧道） | 支持 WebSocket（CDN / 反代，原生支持 0-RTT `ed=2048`）或直连 TCP（`xtls-rprx-vision` 流控），配自签或自定义 PEM 证书（客户端请关闭 Mux 填充与 TCP Brutal） |
+| **Shadowsocks** (`shadowsocks`) | TCP + UDP（可关 UDP） | 支持（原生 UDP，可关闭） | 推荐 SS-2022（`2022-blake3-aes-128-gcm` / `256-gcm`），原生多用户 |
+| **Hysteria2** (`hysteria2`) | UDP（QUIC） | 支持（原生 QUIC/UDP） | 弱网加速；自签模式附带 `pinSHA256`，自定义 PEM 不锁定指纹便于续期 |
+| **Trojan** (`trojan`) | TCP | 支持（TLS/TCP 隧道） | 兼容 TCP / WebSocket + TLS，按账号密码分流，无需放行宿主机 UDP 端口 |
+| **VMess** (`vmess`) | TCP | 支持（TCP 隧道） | 默认 AEAD + WebSocket（免自签证书报错），支持关闭外层 TLS 或使用自定义 CA 签发 PEM 证书 |
+| **TUIC v5** (`tuic`) | UDP（QUIC） | 支持（原生 QUIC/UDP） | 按账号 UUID + 密码认证，支持 BBR / CUBIC / New Reno 与 `native`/`quic` UDP 中继（自签模式固定开启 `allow_insecure`） |
+| **AnyTLS** (`anytls`) | TCP | 支持（UoT / TLS 隧道） | 内置 TLS 流量填充抗识别，经 UoT 承载 UDP，无需放行宿主机 UDP 端口 |
+
+   - 本地 `SOCKS5`、`HTTP`、`Mixed` 入站仅支持 TCP，**不支持 UDP 转发**；页面上会在监听入口、概览和一键中转弹窗中标注各入口的 UDP 支持方式（`UDP 原生` / `UDP 隧道` / `仅 TCP`）。
    - 若 Docker 宿主机端口与容器内监听端口不同，可在入口中填写 **公网映射端口**；在 **概览** 页面的 **Docker 公网 VPS 端口映射助手** 中可直接复制精准的 `ports:`（含 `/tcp` 与 `/udp`）配置。
 4. **导出单节点或创建网关订阅**：
    - 单入口导出：点击入口行的 **节点链接**，直接复制单条链接或扫描二维码。

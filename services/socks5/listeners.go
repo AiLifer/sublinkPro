@@ -52,6 +52,8 @@ type ListenerStatus struct {
 	EffectivePublicHost  string              `json:"effectivePublicHost,omitempty"`
 	EffectivePublicPort  int                 `json:"effectivePublicPort,omitempty"`
 	Transports           []TransportProtocol `json:"transports,omitempty"`
+	SupportsUDP          bool                `json:"supportsUdp"`
+	UDPMode              string              `json:"udpMode,omitempty"`
 	ExpandedNodeCount    int                 `json:"expandedNodeCount"`
 }
 
@@ -82,7 +84,7 @@ func normalizeInboundProtocol(value string) (string, error) {
 	if IsMihomoInboundProtocol(value) {
 		return value, nil
 	}
-	return "", errors.New("listener protocol must be socks5, http, mixed, vless, shadowsocks, or hysteria2")
+	return "", errors.New("listener protocol must be socks5, http, mixed, vless, vless_ws, shadowsocks, hysteria2, trojan, vmess, tuic, or anytls")
 }
 
 func normalizeListenerWithExisting(base Config, input ListenerSpec, existing *ListenerSpec) (ListenerSpec, error) {
@@ -280,7 +282,11 @@ func UpdateListener(base Config, id string, input ListenerSpec) (ListenerSpec, e
 	if err != nil {
 		return input, err
 	}
-	input.ID = id
+	targetID := strings.ToLower(strings.TrimSpace(input.ID))
+	if targetID == "" {
+		targetID = id
+	}
+	input.ID = targetID
 	index := -1
 	for i := range listeners {
 		if listeners[i].ID == id {
@@ -302,10 +308,29 @@ func UpdateListener(base Config, id string, input ListenerSpec) (ListenerSpec, e
 	return SanitizeListenerSpec(normalized), nil
 }
 
+// DockerPortConflict describes two or more enabled listeners sharing the same host port and transport.
+type DockerPortConflict struct {
+	HostPort    int               `json:"hostPort"`
+	Transport   TransportProtocol `json:"transport"`
+	ListenerIDs []string          `json:"listenerIds"`
+}
+
 // BuildDockerPortMappings computes the Docker port publish list (TCP/UDP) needed
 // for all enabled listeners so Docker VPS deployments don't miss UDP mappings.
 func BuildDockerPortMappings(base Config, listeners []ListenerSpec) []DockerPortMapping {
+	mappings, _ := BuildDockerPortMappingsChecked(base, listeners)
+	return mappings
+}
+
+// BuildDockerPortMappingsChecked builds Docker port mappings and detects hostPort/transport
+// collisions across enabled listeners that would prevent Docker from starting.
+func BuildDockerPortMappingsChecked(base Config, listeners []ListenerSpec) ([]DockerPortMapping, []DockerPortConflict) {
 	mappings := make([]DockerPortMapping, 0, len(listeners)*2)
+	type bindingKey struct {
+		hostPort  int
+		transport TransportProtocol
+	}
+	byBinding := make(map[bindingKey][]string, len(listeners)*2)
 	for _, spec := range listeners {
 		if !spec.Enabled {
 			continue
@@ -322,9 +347,29 @@ func BuildDockerPortMappings(base Config, listeners []ListenerSpec) []DockerPort
 				ComposeEntry:  entry,
 				DockerFlag:    "-p " + entry,
 			})
+			key := bindingKey{hostPort: hostPort, transport: transport}
+			byBinding[key] = append(byBinding[key], spec.ID)
 		}
 	}
-	return mappings
+	conflicts := make([]DockerPortConflict, 0)
+	for key, ids := range byBinding {
+		if len(ids) > 1 {
+			sortedIDs := append([]string(nil), ids...)
+			sort.Strings(sortedIDs)
+			conflicts = append(conflicts, DockerPortConflict{
+				HostPort:    key.hostPort,
+				Transport:   key.transport,
+				ListenerIDs: sortedIDs,
+			})
+		}
+	}
+	sort.Slice(conflicts, func(i, j int) bool {
+		if conflicts[i].HostPort != conflicts[j].HostPort {
+			return conflicts[i].HostPort < conflicts[j].HostPort
+		}
+		return conflicts[i].Transport < conflicts[j].Transport
+	})
+	return mappings, conflicts
 }
 
 func DeleteListener(base Config, id string) error {
@@ -381,9 +426,23 @@ func listenerConfig(base Config, spec ListenerSpec) (Config, error) {
 
 // ApplyListenerChange publishes the saved listener definitions or restores the previous definitions.
 func (m *Manager) ApplyListenerChange(cfg Config, previous []ListenerSpec) error {
-	if err := m.Apply(cfg); err != nil {
-		_, restoreErr := SaveListeners(cfg, previous)
-		return errors.Join(err, restoreErr)
+	return m.ApplyListenerChangeWithRename(cfg, previous, "", "", nil)
+}
+
+// ApplyListenerChangeWithRename publishes saved listeners while migrating runtime state for
+// an optional oldID -> newID rename. On failure it restores previous listeners and any
+// migrated gateway subscription references.
+func (m *Manager) ApplyListenerChangeWithRename(cfg Config, previous []ListenerSpec, oldID, newID string, previousSubscriptions map[int][]string) error {
+	oldID = strings.ToLower(strings.TrimSpace(oldID))
+	newID = strings.ToLower(strings.TrimSpace(newID))
+	var renames map[string]string
+	if oldID != "" && newID != "" && oldID != newID {
+		renames = map[string]string{newID: oldID}
+	}
+	if err := m.ApplyWithRenames(cfg, renames); err != nil {
+		_, restoreListenerErr := SaveListeners(cfg, previous)
+		restoreSubErr := models.RestoreGatewaySubscriptionListenerIDs(previousSubscriptions)
+		return errors.Join(err, restoreListenerErr, restoreSubErr)
 	}
 	return nil
 }

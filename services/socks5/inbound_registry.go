@@ -14,8 +14,13 @@ import (
 
 const (
 	ProtocolVLESS       = "vless"
+	ProtocolVLESSWS     = "vless_ws"
 	ProtocolShadowsocks = "shadowsocks"
 	ProtocolHysteria2   = "hysteria2"
+	ProtocolTrojan      = "trojan"
+	ProtocolVMess       = "vmess"
+	ProtocolTUIC        = "tuic"
+	ProtocolAnyTLS      = "anytls"
 )
 
 // TransportProtocol describes the L4 socket protocol(s) bound by an inbound listener.
@@ -24,6 +29,13 @@ type TransportProtocol string
 const (
 	TransportTCP TransportProtocol = "tcp"
 	TransportUDP TransportProtocol = "udp"
+)
+
+// UDP capability modes exposed to operators and client UIs.
+const (
+	UDPModeNative = "native" // Native UDP / QUIC relay (requires UDP port open on host/Docker)
+	UDPModeTunnel = "tunnel" // UDP carried inside TCP/TLS tunnel (no host UDP port needed)
+	UDPModeNone   = "none"   // TCP only, UDP not supported
 )
 
 // ListenerProtocolOptions stores protocol-specific settings for encrypted inbounds.
@@ -44,23 +56,40 @@ type ListenerProtocolOptions struct {
 	ServerPassword string `json:"serverPassword,omitempty"`
 	UDPEnabled     *bool  `json:"udpEnabled,omitempty"`
 
-	// Hysteria2 / TLS
-	TLSMode         string `json:"tlsMode,omitempty"` // self_signed | custom_pem
+	// Hysteria2 / TLS (shared across TLS-backed protocols)
+	TLSMode         string `json:"tlsMode,omitempty"` // none | self_signed | custom_pem
 	TLSCertificate  string `json:"tlsCertificate,omitempty"`
 	TLSPrivateKey   string `json:"tlsPrivateKey,omitempty"`
 	TLSSNI          string `json:"tlsSni,omitempty"`
 	CertFingerprint string `json:"certFingerprint,omitempty"`
+	DisableCertPin  bool   `json:"disableCertPin,omitempty"`
 	AllowInsecure   *bool  `json:"allowInsecure,omitempty"`
 	Obfs            string `json:"obfs,omitempty"` // "" | salamander
 	ObfsPassword    string `json:"obfsPassword,omitempty"`
 	UpMbps          int    `json:"upMbps,omitempty"`
 	DownMbps        int    `json:"downMbps,omitempty"`
 	Masquerade      string `json:"masquerade,omitempty"`
-	HasRealityKey   bool   `json:"hasRealityKey,omitempty"`
-	HasTLSKey       bool   `json:"hasTlsKey,omitempty"`
-	HasServerPass   bool   `json:"hasServerPassword,omitempty"`
-	HasObfsPassword bool   `json:"hasObfsPassword,omitempty"`
-	ClearObfsPass   bool   `json:"clearObfsPassword,omitempty"`
+
+	// WebSocket / Transport (VLESS WS+TLS, Trojan, VMess)
+	Transport         string `json:"transport,omitempty"` // tcp | ws
+	WSPath            string `json:"wsPath,omitempty"`
+	WSHost            string `json:"wsHost,omitempty"`
+	WSMaxEarlyData    int    `json:"wsMaxEarlyData,omitempty"`
+	WSEarlyDataHeader string `json:"wsEarlyDataHeader,omitempty"`
+
+	// TUIC v5
+	CongestionControl string   `json:"congestionControl,omitempty"` // bbr | cubic | new_reno
+	UDPRelayMode      string   `json:"udpRelayMode,omitempty"`      // native | quic
+	ALPN              []string `json:"alpn,omitempty"`
+
+	// AnyTLS
+	PaddingScheme string `json:"paddingScheme,omitempty"`
+
+	HasRealityKey   bool `json:"hasRealityKey,omitempty"`
+	HasTLSKey       bool `json:"hasTlsKey,omitempty"`
+	HasServerPass   bool `json:"hasServerPassword,omitempty"`
+	HasObfsPassword bool `json:"hasObfsPassword,omitempty"`
+	ClearObfsPass   bool `json:"clearObfsPassword,omitempty"`
 }
 
 // InboundProtocolMeta describes a registered gateway inbound protocol for UI/API consumers.
@@ -73,6 +102,8 @@ type InboundProtocolMeta struct {
 	SupportsMultiUser bool                `json:"supportsMultiUser"`
 	SupportsExport    bool                `json:"supportsExport"`
 	RequiresCert      bool                `json:"requiresCert"`
+	SupportsUDP       bool                `json:"supportsUdp"`
+	UDPMode           string              `json:"udpMode,omitempty"`
 	Badge             string              `json:"badge,omitempty"`
 }
 
@@ -108,6 +139,7 @@ type DockerPortMapping struct {
 type InboundProtocolHandler interface {
 	Meta() InboundProtocolMeta
 	Transports(opts ListenerProtocolOptions) []TransportProtocol
+	SupportsUDP(opts ListenerProtocolOptions) (bool, string)
 	NormalizeOptions(input ListenerProtocolOptions, existing *ListenerProtocolOptions) (ListenerProtocolOptions, error)
 	EncryptSecrets(opts ListenerProtocolOptions) (ListenerProtocolOptions, error)
 	DecryptSecrets(opts ListenerProtocolOptions) (ListenerProtocolOptions, error)
@@ -160,8 +192,13 @@ func ListInboundProtocols() []InboundProtocolMeta {
 
 	order := map[string]int{
 		ProtocolVLESS:       1,
-		ProtocolShadowsocks: 2,
-		ProtocolHysteria2:   3,
+		ProtocolVLESSWS:     2,
+		ProtocolShadowsocks: 3,
+		ProtocolHysteria2:   4,
+		ProtocolTrojan:      5,
+		ProtocolVMess:       6,
+		ProtocolTUIC:        7,
+		ProtocolAnyTLS:      8,
 	}
 	sort.Slice(encrypted, func(i, j int) bool {
 		oi, oki := order[encrypted[i].Name]
@@ -181,6 +218,8 @@ func ListInboundProtocols() []InboundProtocolMeta {
 			DefaultPort:       7890,
 			SupportsMultiUser: true,
 			SupportsExport:    false,
+			SupportsUDP:       false,
+			UDPMode:           UDPModeNone,
 		},
 		{
 			Name:              ProtocolSOCKS5,
@@ -190,6 +229,8 @@ func ListInboundProtocols() []InboundProtocolMeta {
 			DefaultPort:       1080,
 			SupportsMultiUser: true,
 			SupportsExport:    false,
+			SupportsUDP:       false,
+			UDPMode:           UDPModeNone,
 		},
 		{
 			Name:              ProtocolHTTP,
@@ -199,6 +240,8 @@ func ListInboundProtocols() []InboundProtocolMeta {
 			DefaultPort:       8080,
 			SupportsMultiUser: true,
 			SupportsExport:    false,
+			SupportsUDP:       false,
+			UDPMode:           UDPModeNone,
 		},
 	}
 	return append(encrypted, locals...)
@@ -209,6 +252,13 @@ func listenerTransports(spec ListenerSpec) []TransportProtocol {
 		return h.Transports(spec.ProtocolOptions)
 	}
 	return []TransportProtocol{TransportTCP}
+}
+
+func listenerUDPCapability(spec ListenerSpec) (bool, string) {
+	if h, ok := getInboundProtocol(spec.Protocol); ok {
+		return h.SupportsUDP(spec.ProtocolOptions)
+	}
+	return false, UDPModeNone
 }
 
 func encryptOptionalSecret(plain string) (string, error) {

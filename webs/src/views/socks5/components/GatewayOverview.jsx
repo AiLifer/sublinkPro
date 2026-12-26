@@ -8,6 +8,7 @@ import Card from '@mui/material/Card';
 import CardContent from '@mui/material/CardContent';
 import Chip from '@mui/material/Chip';
 import Stack from '@mui/material/Stack';
+import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { visuallyHidden } from '@mui/utils';
 import ContentCopy from '@mui/icons-material/ContentCopy';
@@ -17,7 +18,7 @@ import TerminalOutlined from '@mui/icons-material/TerminalOutlined';
 
 import { getGatewayDockerPorts } from 'api/proxyGateway';
 import { copyText } from 'utils/clipboard';
-import { isEncryptedProtocol, requiresSharedCredentials } from '../gatewaySettings';
+import { getListenerUdpCapability, getUdpChipColor, isEncryptedProtocol, requiresSharedCredentials } from '../gatewaySettings';
 
 const wildcardHosts = new Set(['0.0.0.0', '::', '0:0:0:0:0:0:0:0']);
 
@@ -231,6 +232,8 @@ export default function GatewayOverview({ status, settings, goToTab, onStart, on
                 const protocol = listener.protocol || 'socks5';
                 const encrypted = isEncryptedProtocol(protocol);
                 const transports = Array.isArray(listener.transports) && listener.transports.length > 0 ? listener.transports : ['tcp'];
+                const { udpMode } = getListenerUdpCapability(listener);
+                const udpChipColor = getUdpChipColor(udpMode);
                 const auth = encrypted ? true : (listener.effectiveRequireAuth ?? listener.requireAuth ?? settings.requireAuth);
                 const hints = [
                   !isPublic && wildcard ? label('wildcardHelp') : !isPublic && loopback ? label('loopbackHelp') : '',
@@ -287,6 +290,14 @@ export default function GatewayOverview({ status, settings, goToTab, onStart, on
                       {transports.map((tr) => (
                         <Chip key={tr} size="small" variant="outlined" label={String(tr).toUpperCase()} />
                       ))}
+                      <Tooltip title={t(`settings.socks5.listeners.udpCapability.tooltip.${udpMode}`)}>
+                        <Chip
+                          size="small"
+                          variant="outlined"
+                          color={udpChipColor}
+                          label={t(`settings.socks5.listeners.udpCapability.short.${udpMode}`)}
+                        />
+                      </Tooltip>
                       <Box component="div" sx={{ maxWidth: '100%' }}>
                         <Box component="dt" sx={visuallyHidden}>
                           {label('authLabel')}

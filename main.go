@@ -197,7 +197,9 @@ func main() {
 	version = "dev"
 	versionData, err := versionFile.ReadFile("VERSION")
 	if err == nil {
-		version = strings.TrimSpace(string(versionData))
+		if trimmed := strings.TrimSpace(string(versionData)); trimmed != "" {
+			version = trimmed
+		}
 	}
 
 	// 处理子命令

@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"sublink/database"
+	"sublink/models"
 	socks5service "sublink/services/socks5"
 )
 
@@ -571,5 +573,127 @@ func TestSocks5ListenerProtocolCompatibility(t *testing.T) {
 		if listener.ID == "http-proxy" && listener.Protocol != "http" {
 			t.Fatalf("invalid PUT modified saved protocol: %+v", listener)
 		}
+	}
+}
+
+func TestSocks5ListenerRenameMigratesSubscriptionsAndRollsBackOnFailure(t *testing.T) {
+	setupBackupAPITestDB(t)
+	if err := database.DB.AutoMigrate(&models.GatewaySubscription{}); err != nil {
+		t.Fatalf("AutoMigrate GatewaySubscription: %v", err)
+	}
+	if err := models.InitGatewaySubscriptionCache(); err != nil {
+		t.Fatalf("InitGatewaySubscriptionCache: %v", err)
+	}
+	socks5service.DefaultManager().Stop()
+	t.Cleanup(socks5service.DefaultManager().Stop)
+	t.Setenv("SUBLINK_API_ENCRYPTION_KEY", "socks5-rename-api-key-0123456789abcdef01234")
+
+	freePort := func() int {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reserve port: %v", err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		return port
+	}
+
+	ssPort := freePort()
+	hyPort := freePort()
+	// Occupy one port to force a runtime bind failure and test full rollback.
+	occupiedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("occupy port: %v", err)
+	}
+	defer func() { _ = occupiedLn.Close() }()
+	occupiedPort := occupiedLn.Addr().(*net.TCPAddr).Port
+
+	base, err := socks5service.SaveConfig(socks5service.Config{
+		Enabled: true, ListenAddress: "127.0.0.1", Port: freePort(), RequireAuth: false, PublicHost: "relay.example.com",
+	})
+	if err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	if _, err := socks5service.CreateAccount(base, socks5service.Account{
+		ID: "u1", Username: "u1", ProfileID: "default", Enabled: true,
+	}); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	if _, err := socks5service.SaveListeners(base, []socks5service.ListenerSpec{
+		{ID: "ss_old", Protocol: socks5service.ProtocolShadowsocks, Enabled: true, ListenAddress: "127.0.0.1", Port: ssPort, DefaultProfileID: "default"},
+		{ID: "hy2_keep", Protocol: socks5service.ProtocolHysteria2, Enabled: true, ListenAddress: "127.0.0.1", Port: hyPort, DefaultProfileID: "default"},
+	}); err != nil {
+		t.Fatalf("SaveListeners: %v", err)
+	}
+	if err := socks5service.DefaultManager().Apply(base); err != nil {
+		t.Fatalf("initial Apply: %v", err)
+	}
+
+	subA := &models.GatewaySubscription{Name: "Sub A", Enabled: true, ListenerIDList: []string{"ss_old", "hy2_keep"}}
+	subB := &models.GatewaySubscription{Name: "Sub B", Enabled: true, ListenerIDList: []string{"ss_old", "vless_new"}}
+	subC := &models.GatewaySubscription{Name: "Sub C", Enabled: true, ListenerIDList: []string{"hy2_keep"}}
+	for _, sub := range []*models.GatewaySubscription{subA, subB, subC} {
+		if err := sub.Create(); err != nil {
+			t.Fatalf("create subscription %s: %v", sub.Name, err)
+		}
+	}
+
+	// 1. Duplicate target ID must be rejected without modifying subscriptions.
+	dupResp := performSocks5JSONRequestWithParams(t, "admin", http.MethodPut, map[string]any{
+		"id": "hy2_keep", "protocol": "shadowsocks", "enabled": true,
+		"listenAddress": "127.0.0.1", "port": ssPort, "defaultProfileId": "default",
+	}, gin.Params{{Key: "id", Value: "ss_old"}}, UpdateSocks5Listener)
+	if !strings.Contains(dupResp.Body.String(), "duplicate SOCKS5 listener ID") {
+		t.Fatalf("expected duplicate listener ID rejection, got %s", dupResp.Body.String())
+	}
+
+	// 2. Rename with occupied port must fail apply and roll back listeners AND subscriptions.
+	failResp := performSocks5JSONRequestWithParams(t, "admin", http.MethodPut, map[string]any{
+		"id": "vless_new", "protocol": "vless_ws", "enabled": true,
+		"listenAddress": "127.0.0.1", "port": occupiedPort, "defaultProfileId": "default",
+		"protocolOptions": map[string]any{"transport": "ws", "tlsMode": "self_signed", "tlsSni": "relay.example.com"},
+	}, gin.Params{{Key: "id", Value: "ss_old"}}, UpdateSocks5Listener)
+	if !strings.Contains(failResp.Body.String(), "settings.socks5.api.listenerApplyFailed") {
+		t.Fatalf("expected apply failure on occupied port, got %s", failResp.Body.String())
+	}
+	gotSubA, err := models.GetGatewaySubscriptionByID(subA.ID)
+	if err != nil || !reflect.DeepEqual(gotSubA.ListenerIDList, []string{"ss_old", "hy2_keep"}) {
+		t.Fatalf("expected Sub A rolled back to [ss_old hy2_keep], err=%v list=%v", err, gotSubA.ListenerIDList)
+	}
+	gotSubB, err := models.GetGatewaySubscriptionByID(subB.ID)
+	if err != nil || !reflect.DeepEqual(gotSubB.ListenerIDList, []string{"ss_old", "vless_new"}) {
+		t.Fatalf("expected Sub B rolled back to [ss_old vless_new], err=%v list=%v", err, gotSubB.ListenerIDList)
+	}
+
+	// 3. Rename + switch protocol on the SAME port must succeed and migrate subscriptions cleanly.
+	okResp := performSocks5JSONRequestWithParams(t, "admin", http.MethodPut, map[string]any{
+		"id": "vless_new", "protocol": "vless_ws", "enabled": true,
+		"listenAddress": "127.0.0.1", "port": ssPort, "defaultProfileId": "default",
+		"protocolOptions": map[string]any{"transport": "ws", "tlsMode": "self_signed", "tlsSni": "relay.example.com"},
+	}, gin.Params{{Key: "id", Value: "ss_old"}}, UpdateSocks5Listener)
+	if !strings.Contains(okResp.Body.String(), `"id":"vless_new"`) || !strings.Contains(okResp.Body.String(), `"protocol":"vless_ws"`) {
+		t.Fatalf("expected rename+protocol switch success, got %s", okResp.Body.String())
+	}
+
+	gotSubA, err = models.GetGatewaySubscriptionByID(subA.ID)
+	if err != nil || !reflect.DeepEqual(gotSubA.ListenerIDList, []string{"vless_new", "hy2_keep"}) {
+		t.Fatalf("expected Sub A migrated to [vless_new hy2_keep], err=%v list=%v", err, gotSubA.ListenerIDList)
+	}
+	gotSubB, err = models.GetGatewaySubscriptionByID(subB.ID)
+	if err != nil || !reflect.DeepEqual(gotSubB.ListenerIDList, []string{"vless_new"}) {
+		t.Fatalf("expected Sub B migrated and deduplicated to [vless_new], err=%v list=%v", err, gotSubB.ListenerIDList)
+	}
+	gotSubC, err := models.GetGatewaySubscriptionByID(subC.ID)
+	if err != nil || !reflect.DeepEqual(gotSubC.ListenerIDList, []string{"hy2_keep"}) {
+		t.Fatalf("expected unrelated Sub C untouched [hy2_keep], err=%v list=%v", err, gotSubC.ListenerIDList)
+	}
+
+	// Re-hydrate from DB directly to confirm persistence, not only cache.
+	if err := models.InitGatewaySubscriptionCache(); err != nil {
+		t.Fatalf("re-init cache: %v", err)
+	}
+	gotSubADB, err := models.GetGatewaySubscriptionByID(subA.ID)
+	if err != nil || !reflect.DeepEqual(gotSubADB.ListenerIDList, []string{"vless_new", "hy2_keep"}) {
+		t.Fatalf("expected persisted Sub A in DB to be [vless_new hy2_keep], err=%v list=%v", err, gotSubADB.ListenerIDList)
 	}
 }

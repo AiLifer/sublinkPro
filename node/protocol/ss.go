@@ -219,20 +219,48 @@ func splitPluginOpts(s string) []string {
 	return result
 }
 
+// escapeSIP002Component 按 SIP002 AEAD-2022 规范对 method / password 执行百分号编码
+// （包括将 Base64 密钥中的 '+'、'/'、'=' 与多用户分隔符 ':' 全部转义）。
+func escapeSIP002Component(raw string) string {
+	return strings.ReplaceAll(url.QueryEscape(raw), "+", "%20")
+}
+
 // ss 编码输出
 // 支持 SIP002 格式：ss://userinfo@host:port/?plugin=xxx#name
+// AEAD-2022 加密方式（2022-blake3-*）按 SIP002 规范对方法名和密码分别做百分号编码后用 ':' 连接，不做整段 Base64。
 func EncodeSSURL(s Ss) string {
-	p := utils.Base64Encode(s.Param.Cipher + ":" + s.Param.Password)
 	// 假设备注没有使用服务器加端口命名
 	if s.Name == "" {
 		s.Name = s.Server + ":" + utils.GetPortString(s.Port)
 	}
 
+	hostPort := formatURLHostPort(s.Server, utils.GetPortString(s.Port))
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.Param.Cipher)), "2022-blake3-") {
+		rawUserInfo := escapeSIP002Component(s.Param.Cipher) + ":" + escapeSIP002Component(s.Param.Password)
+		var b strings.Builder
+		b.WriteString("ss://")
+		b.WriteString(rawUserInfo)
+		b.WriteByte('@')
+		b.WriteString(hostPort)
+		if s.Plugin.Name != "" {
+			q := url.Values{}
+			q.Set("plugin", encodeSSPlugin(s.Plugin))
+			b.WriteString("/?")
+			b.WriteString(q.Encode())
+		}
+		if s.Name != "" {
+			frag := url.URL{Fragment: s.Name}
+			b.WriteString(frag.String())
+		}
+		return b.String()
+	}
+
+	p := utils.Base64Encode(s.Param.Cipher + ":" + s.Param.Password)
 	// 构建基础 URL
 	u := url.URL{
 		Scheme:   "ss",
 		User:     url.User(p),
-		Host:     formatURLHostPort(s.Server, utils.GetPortString(s.Port)),
+		Host:     hostPort,
 		Fragment: s.Name,
 	}
 

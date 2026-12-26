@@ -54,8 +54,8 @@ export function updateSocks5Account(id, data) {
   return request({ url: `/v1/proxy-gateway/accounts/${encodeURIComponent(id)}`, method: 'put', data });
 }
 
-export function deleteSocks5Account(id) {
-  return request({ url: `/v1/proxy-gateway/accounts/${encodeURIComponent(id)}`, method: 'delete' });
+export function deleteSocks5Account(id, params) {
+  return request({ url: `/v1/proxy-gateway/accounts/${encodeURIComponent(id)}`, method: 'delete', params });
 }
 
 export function getSocks5RoutingProfiles() {

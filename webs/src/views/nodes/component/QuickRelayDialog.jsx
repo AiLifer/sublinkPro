@@ -42,26 +42,18 @@ import QrCode2OutlinedIcon from '@mui/icons-material/QrCode2Outlined';
 import useResolvedColorScheme from 'hooks/useResolvedColorScheme';
 import { getSocks5Listeners, getSocks5Settings, quickCreateGatewayRelay } from 'api/proxyGateway';
 import { copyText } from 'utils/clipboard';
-import { isEncryptedProtocol } from '../../socks5/gatewaySettings';
+import {
+  ENCRYPTED_PROTOCOL_LIST,
+  GATEWAY_PROTOCOL_META,
+  getListenerTransports,
+  getListenerUdpCapability,
+  getUdpChipColor,
+  isEncryptedProtocol
+} from '../../socks5/gatewaySettings';
 import { getNodeDialogPaperSx, getNodeFieldControlSx, getNodeThemeTokens } from '../nodeTheme';
 
 const MAX_QUICK_RELAY_NODES = 32;
 const MAX_DISPLAY_NAME_BYTES = 64;
-
-const NEW_LISTENER_DEFAULT_PORTS = {
-  shadowsocks: 18388,
-  hysteria2: 18443,
-  vless: 1443
-};
-
-const PROTOCOL_TRANSPORTS = {
-  shadowsocks: ['tcp', 'udp'],
-  hysteria2: ['udp'],
-  vless: ['tcp'],
-  socks5: ['tcp'],
-  http: ['tcp'],
-  mixed: ['tcp']
-};
 
 function utf8ByteLength(str) {
   if (!str) return 0;
@@ -125,12 +117,12 @@ function hasInvalidHostSyntax(raw) {
 }
 
 function findNextAvailablePort(protocol, existingListeners) {
-  const basePort = NEW_LISTENER_DEFAULT_PORTS[protocol] || 18388;
-  const wanted = PROTOCOL_TRANSPORTS[protocol] || ['tcp'];
+  const basePort = GATEWAY_PROTOCOL_META[protocol]?.quickRelayPort || 18388;
+  const wanted = getListenerTransports(protocol);
   const conflicts = (port) =>
     existingListeners.some((item) => {
-      if (item.port !== port) return false;
-      const existing = PROTOCOL_TRANSPORTS[item.protocol] || ['tcp'];
+      if (!item.enabled || item.port !== port) return false;
+      const existing = getListenerTransports(item.protocol, item.protocolOptions);
       return wanted.some((tr) => existing.includes(tr));
     });
   for (let offset = 0; offset < 200; offset++) {
@@ -180,7 +172,7 @@ export default function QuickRelayDialog({ open, nodes, onClose, showMessage }) 
 
   const [createNewListener, setCreateNewListener] = useState(false);
   const [newProtocol, setNewProtocol] = useState('shadowsocks');
-  const [newPort, setNewPort] = useState(String(NEW_LISTENER_DEFAULT_PORTS.shadowsocks));
+  const [newPort, setNewPort] = useState(String(GATEWAY_PROTOCOL_META.shadowsocks.quickRelayPort));
   const [portManuallyEdited, setPortManuallyEdited] = useState(false);
   const [newPublicPort, setNewPublicPort] = useState('');
 
@@ -285,7 +277,7 @@ export default function QuickRelayDialog({ open, nodes, onClose, showMessage }) 
     setAdvancedOpen(false);
     setMode(initialNodes.length > 1 ? 'pool' : 'per_node');
     setNewProtocol('shadowsocks');
-    setNewPort(String(NEW_LISTENER_DEFAULT_PORTS.shadowsocks));
+    setNewPort(String(GATEWAY_PROTOCOL_META.shadowsocks.quickRelayPort));
     setPortManuallyEdited(false);
     setNewPublicPort('');
     void loadGatewayState();
@@ -355,11 +347,11 @@ export default function QuickRelayDialog({ open, nodes, onClose, showMessage }) 
   const parsedNewPort = /^\d+$/.test(trimmedNewPort) ? Number(trimmedNewPort) : NaN;
   const newPortConflict = useMemo(() => {
     if (!createNewListener || !Number.isInteger(parsedNewPort) || parsedNewPort < 1 || parsedNewPort > 65535) return null;
-    const wantedTransports = PROTOCOL_TRANSPORTS[newProtocol] || ['tcp'];
+    const wantedTransports = getListenerTransports(newProtocol);
     return (
       listeners.find((item) => {
-        if (item.port !== parsedNewPort) return false;
-        const existingTransports = PROTOCOL_TRANSPORTS[item.protocol] || ['tcp'];
+        if (!item.enabled || item.port !== parsedNewPort) return false;
+        const existingTransports = getListenerTransports(item.protocol, item.protocolOptions);
         return wantedTransports.some((tr) => existingTransports.includes(tr));
       }) || null
     );
@@ -531,12 +523,8 @@ export default function QuickRelayDialog({ open, nodes, onClose, showMessage }) 
   const expectedLinkCount = expectedAccountCount * totalSelectedListeners;
 
   const activeDockerText = dockerSnippetTab === 'flags' && result?.dockerFlags ? result.dockerFlags : result?.composeSnippet || '';
-  const autoGenHintKey =
-    newProtocol === 'vless'
-      ? 'nodes.quickRelay.autoGenHints.vless'
-      : newProtocol === 'hysteria2'
-        ? 'nodes.quickRelay.autoGenHints.hysteria2'
-        : 'nodes.quickRelay.autoGenHints.shadowsocks';
+  const autoGenHintKey = `nodes.quickRelay.autoGenHints.${newProtocol}`;
+  const newProtocolUdp = getListenerUdpCapability(newProtocol);
 
   return (
     <Dialog
@@ -945,6 +933,8 @@ export default function QuickRelayDialog({ open, nodes, onClose, showMessage }) 
                           ? `:${listener.publicPort} → :${listener.port}`
                           : `:${effectivePort}`;
                       const hostSuffix = listener.publicHost ? ` · ${listener.publicHost}` : '';
+                      const { udpMode } = getListenerUdpCapability(listener);
+                      const udpChipColor = getUdpChipColor(udpMode);
                       return (
                         <ListItemButton
                           key={listener.id}
@@ -992,6 +982,15 @@ export default function QuickRelayDialog({ open, nodes, onClose, showMessage }) 
                               </Typography>
                             </Box>
                           </Stack>
+                          <Tooltip title={t(`settings.socks5.listeners.udpCapability.tooltip.${udpMode}`)}>
+                            <Chip
+                              size="small"
+                              variant="outlined"
+                              color={udpChipColor}
+                              label={t(`settings.socks5.listeners.udpCapability.short.${udpMode}`)}
+                              sx={{ flexShrink: 0 }}
+                            />
+                          </Tooltip>
                         </ListItemButton>
                       );
                     })}
@@ -1039,9 +1038,11 @@ export default function QuickRelayDialog({ open, nodes, onClose, showMessage }) 
                         onChange={(e) => handleProtocolChange(e.target.value)}
                         sx={fieldControlSx}
                       >
-                        <MenuItem value="shadowsocks">{t('nodes.quickRelay.protocolOptions.shadowsocks')}</MenuItem>
-                        <MenuItem value="hysteria2">{t('nodes.quickRelay.protocolOptions.hysteria2')}</MenuItem>
-                        <MenuItem value="vless">{t('nodes.quickRelay.protocolOptions.vless')}</MenuItem>
+                        {ENCRYPTED_PROTOCOL_LIST.map((protoId) => (
+                          <MenuItem key={protoId} value={protoId}>
+                            {t(`nodes.quickRelay.protocolOptions.${protoId}`)}
+                          </MenuItem>
+                        ))}
                       </TextField>
                       <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.25}>
                         <TextField
@@ -1076,9 +1077,18 @@ export default function QuickRelayDialog({ open, nodes, onClose, showMessage }) 
                         />
                       </Stack>
                     </Stack>
-                    <Typography variant="caption" sx={{ color: tokens.secondaryText, display: 'block', mt: 0.75 }}>
-                      {t(autoGenHintKey)}
-                    </Typography>
+                    <Stack direction="row" spacing={0.75} alignItems="center" useFlexGap flexWrap="wrap" sx={{ mt: 0.75 }}>
+                      <Chip
+                        size="small"
+                        variant="outlined"
+                        color={getUdpChipColor(newProtocolUdp.udpMode)}
+                        label={t(`settings.socks5.listeners.udpCapability.short.${newProtocolUdp.udpMode}`)}
+                        sx={{ height: 20, fontSize: '0.7rem' }}
+                      />
+                      <Typography variant="caption" sx={{ color: tokens.secondaryText }}>
+                        {t(autoGenHintKey)}
+                      </Typography>
+                    </Stack>
                   </Box>
                 </Collapse>
               </Box>

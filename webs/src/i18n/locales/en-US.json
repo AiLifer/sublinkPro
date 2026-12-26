@@ -1125,11 +1125,13 @@
         "accountCreated": "Proxy account created",
         "accountUpdated": "Proxy account updated",
         "accountDeleted": "Proxy account deleted",
+        "accountDeletedWithProfile": "Proxy account and linked routing profile deleted",
         "invalidAccount": "Invalid proxy account ID",
         "protocolsLoaded": "Inbound protocols loaded",
         "keygenSuccess": "Credentials generated",
         "keygenFailed": "Failed to generate credentials: {{message}}",
         "dockerPortsLoaded": "Docker port mappings loaded",
+        "dockerPortConflict": "Host port conflict detected: {{conflicts}}",
         "exportLinksLoaded": "Node links generated",
         "exportLinksFailed": "Failed to export node links: {{message}}",
         "subscriptionsLoaded": "Gateway subscriptions loaded",
@@ -1174,11 +1176,17 @@
         "ss2022Key256Pending": "New 256-bit key ready (save to apply)",
         "profile": "Routing profile",
         "enabled": "Enable this account",
-        "deleteConfirm": "Delete proxy account “{{username}}”? New connections using it will be rejected.",
+        "deleteTitle": "Delete independent account",
+        "deleting": "Deleting...",
+        "deleteConfirm": "Delete proxy account “{{username}}”? Its credentials and exported subscription nodes will stop working immediately.",
+        "deleteLinkedProfileLabel": "Also delete linked custom routing profile “{{name}} ({{id}})”",
+        "deleteLinkedProfileHelper": "Only this account references this profile, so it can be cleaned up together.",
+        "linkedProfileKeptHint": "Linked routing profile “{{name}} ({{id}})” is still referenced by another account or listener and will be kept.",
         "messages": {
           "created": "Proxy account created",
           "updated": "Proxy account updated",
-          "deleted": "Proxy account deleted"
+          "deleted": "Proxy account deleted",
+          "deletedWithProfile": "Proxy account and linked routing profile deleted"
         }
       },
       "docker": {
@@ -1243,13 +1251,15 @@
       },
       "listeners": {
         "title": "Proxy listeners",
-        "subheader": "Configure public encrypted inbounds (VLESS Reality, Shadowsocks, Hysteria2) and local inbounds (Mixed, SOCKS5, HTTP). Multiple accounts on one port route independently.",
+        "subheader": "Configure 8 public encrypted inbounds (VLESS Reality, VLESS TLS, Shadowsocks, Hysteria2, Trojan, VMess, TUIC, AnyTLS) and local inbounds (Mixed, SOCKS5, HTTP). Multiple accounts on one port route independently.",
         "create": "New listener",
         "empty": "No listeners configured.",
         "createTitle": "Create proxy listener",
         "editTitle": "Edit proxy listener",
         "id": "Listener ID",
-        "idHelper": "1-32 lowercase letters, digits, underscores, or hyphens. The ID cannot be changed after creation.",
+        "idHelper": "1-32 lowercase letters, digits, underscores, or hyphens. Renaming updates linked subscriptions and runtime state automatically.",
+        "idRenameHelper": "Renaming will automatically update linked gateway subscriptions and migrate runtime state.",
+        "idDuplicate": "This listener ID is already in use.",
         "address": "Listen address",
         "listenAddressEncryptedHelper": "Use 0.0.0.0 for Docker / public VPS deployments.",
         "port": "Container listen port",
@@ -1281,12 +1291,67 @@
         "exportLinksTitle": "Exported node links: {{id}}",
         "noExportedNodes": "No nodes available to export. Ensure a public host and at least one enabled account are configured.",
         "copyAllLinks": "Copy all links",
-        "protocolGroupEncrypted": "Public encrypted inbounds (recommended · multi-user & subscription export)",
+        "protocolGroupEncrypted": "Public encrypted inbounds (recommended · multi-user, UDP & subscription export)",
         "protocolGroupLocal": "Local / plaintext inbounds",
+        "localProtocolUdpHint": "Local SOCKS5 / HTTP / Mixed listeners forward TCP only (UDP is not supported).",
+        "tlsSectionTitle": "TLS certificate & security",
+        "tlsModeNone": "No outer TLS (protocol AEAD / reverse-proxy origin)",
+        "customPemNoPinHelper": "Custom PEM certificates do not export pinSHA256 so CA renewals never break existing clients.",
+        "disableCertPin": "Omit certificate fingerprint in exports (enable behind Cloudflare CDN / reverse proxy)",
+        "disableCertPinHelper": "Omits pcs / pinSHA256 from exported URIs and Clash configs so Clash validates the CDN edge certificate instead of failing fingerprint checks.",
+        "certPinOmittedTag": "omitted on export",
+        "transportMode": "Transport",
+        "udpCapability": {
+          "short": {
+            "native": "Native UDP",
+            "tunnel": "UDP via TCP",
+            "none": "TCP only"
+          },
+          "tooltip": {
+            "native": "Supports native UDP / QUIC relay. Ensure your VPS firewall and Docker publish the UDP port.",
+            "tunnel": "Supports UDP forwarding tunneled inside TCP/TLS. Only the TCP port needs to be open in Docker/firewall.",
+            "none": "UDP forwarding is not supported on this listener (TCP only)."
+          },
+          "preview": {
+            "native": "UDP forwarding: Supported (native UDP / QUIC — publish and allow the UDP port on host/Docker)",
+            "tunnel": "UDP forwarding: Supported (tunneled over TCP/TLS — no host UDP port required)",
+            "none": "UDP forwarding: Not supported (TCP only)"
+          }
+        },
         "badges": {
-          "certFree": "No domain or cert · primary TCP",
-          "ss2022": "SS-2022 multi-user · TCP+UDP",
-          "udpFast": "QUIC acceleration · self-signed ready"
+          "certFree": "No domain/cert",
+          "cdnReady": "WS / TCP + TLS",
+          "ss2022": "SS-2022 multi-user",
+          "udpFast": "QUIC acceleration",
+          "tlsCompat": "Standard TLS",
+          "wsCompat": "Wide compat · AEAD",
+          "quicUdp": "QUIC native UDP",
+          "antiDetect": "Padded TLS"
+        },
+        "ws": {
+          "path": "WebSocket path",
+          "pathHelper": "Must start with /, e.g. /v1. Pasting ?ed=2048 splits into the 0-RTT field below.",
+          "host": "WebSocket Host (optional)",
+          "hostHelper": "Set your CDN/reverse-proxy domain; defaults to SNI or public host.",
+          "maxEarlyData": "0-RTT Early Data (bytes, ed)",
+          "maxEarlyDataHelper": "Recommended 2048 for Cloudflare CDN (0 = disabled). Server accepts both plain WS and 0-RTT.",
+          "earlyDataHeader": "Early Data header name",
+          "earlyDataHeaderHelper": "Standard value is Sec-WebSocket-Protocol; exported to URI, Clash/Mihomo, and Sing-box.",
+          "earlyDataPresetCf": "2048 · CF recommended",
+          "earlyDataPresetOff": "0 · Disabled",
+          "cfPortReady": "Public port {{port}} is supported by Cloudflare CDN. For CF preferred IP acceleration, set Public host to the preferred IP and set SNI + WS Host to your CF domain.",
+          "cfPortHint": "To proxy through Cloudflare CDN, map a supported port ({{ports}}; current: {{port}}). Use a Cloudflare Origin PEM cert with Full (strict) SSL.",
+          "clientCompatHint": "Client compatibility: 0-RTT Early Data is natively supported; disable Mux padding and TCP Brutal on clients."
+        },
+        "tuic": {
+          "congestionControl": "Congestion control",
+          "udpRelayMode": "UDP relay mode",
+          "selfSignedAllowInsecureLocked": "TUIC URIs cannot carry pinSHA256, so allowInsecure is locked on in self-signed mode; use custom PEM for strict CA verification."
+        },
+        "anytls": {
+          "paddingScheme": "Padding scheme (optional)",
+          "paddingPlaceholder": "Leave blank to use mihomo default padding",
+          "paddingHelper": "Optional custom AnyTLS padding rules; leave blank for defaults."
         },
         "vless": {
           "dest": "Masquerade target (dest)",
@@ -1342,8 +1407,13 @@
           "http": "HTTP",
           "mixed": "Mixed (SOCKS5 + HTTP)",
           "vless": "VLESS Reality",
+          "vless_ws": "VLESS TLS (WS / TCP)",
           "shadowsocks": "Shadowsocks",
-          "hysteria2": "Hysteria2"
+          "hysteria2": "Hysteria2",
+          "trojan": "Trojan",
+          "vmess": "VMess",
+          "tuic": "TUIC v5",
+          "anytls": "AnyTLS"
         }
       }
     },
@@ -3046,14 +3116,24 @@
       "containerPortHelper": "Port inside the container.",
       "publicPortShortHelper": "External host port if mapped differently; leave blank if identical.",
       "autoGenHints": {
-        "shadowsocks": "Automatically provisions SS-2022 server and account keys with TCP + UDP support.",
-        "hysteria2": "Automatically generates a self-signed TLS certificate and pinSHA256 fingerprint (open UDP in firewall).",
-        "vless": "Automatically generates a Reality X25519 keypair and Short ID — no domain or certificate required (TCP)."
+        "shadowsocks": "Auto-provisions SS-2022 server and account keys with native TCP + UDP (open UDP port).",
+        "hysteria2": "Auto-generates a self-signed TLS cert and pinSHA256 for native QUIC/UDP (open UDP in firewall).",
+        "vless": "Auto-generates Reality X25519 keys and Short ID — cert-free; tunnels UDP over TCP (no UDP port needed).",
+        "vless_ws": "Auto-generates a self-signed TLS cert (defaults to WS /ws; switchable to TCP+Vision in Listeners); tunnels UDP over TCP/TLS.",
+        "trojan": "Auto-generates a self-signed TLS cert with per-account password auth; tunnels UDP over TLS/TCP.",
+        "vmess": "Defaults to VMess AEAD + WebSocket (/vmess) without self-signed cert warnings; tunnels UDP over TCP.",
+        "tuic": "Auto-generates a self-signed TLS cert with UUID + password auth for native QUIC/UDP (open UDP port).",
+        "anytls": "Auto-generates a self-signed TLS cert with traffic padding; tunnels UDP via UoT over TLS/TCP."
       },
       "protocolOptions": {
-        "shadowsocks": "Shadowsocks (TCP + UDP · General purpose)",
-        "hysteria2": "Hysteria2 (UDP / QUIC only · High-loss networks)",
-        "vless": "VLESS Reality (TCP only · No domain/cert needed)"
+        "vless": "VLESS Reality (TCP · Cert-free · UDP via TCP)",
+        "vless_ws": "VLESS TLS (WS / TCP · Self-signed or PEM · UDP via TCP)",
+        "shadowsocks": "Shadowsocks (TCP + UDP · General purpose · Native UDP)",
+        "hysteria2": "Hysteria2 (UDP / QUIC only · High-loss · Native UDP)",
+        "trojan": "Trojan (TCP / TLS · Wide compat · UDP via TCP)",
+        "vmess": "VMess (TCP / WS · AEAD · UDP via TCP)",
+        "tuic": "TUIC v5 (UDP / QUIC only · BBR · Native UDP)",
+        "anytls": "AnyTLS (TCP / TLS · Padded TLS · UDP via TCP)"
       },
       "publicHostRequiredHelper": "Enter your VPS public domain or IP (without http:// or port) so clients can connect.",
       "publicHostActive": "Using gateway public host: {{host}}",
